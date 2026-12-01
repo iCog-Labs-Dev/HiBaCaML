@@ -23,7 +23,6 @@ from hibacaml.types import Task
 def _load_mnist_arrays() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load the raw uint8 MNIST arrays."""
 
-    # JAX is already required; selecting it keeps keras off a TensorFlow backend
     os.environ.setdefault("KERAS_BACKEND", "jax")
     from keras.datasets import mnist
 
@@ -37,7 +36,7 @@ def _normalize_images(images: np.ndarray) -> np.ndarray:
         images = images[..., None]
     mean = np.float32(0.1307)
     std = np.float32(0.3081)
-    return ((images - mean) / std).astype(np.float32)
+    return (images - mean) / std
 
 
 _ROWS, _COLS = np.indices((28, 28), dtype=np.float64)
@@ -50,6 +49,7 @@ _MODE_FROM_STUDY_LABEL = {label: mode for mode, label in _STUDY_LABELS.items()}
 
 def _deskew(image):
     """Deskew one digit about its intensity centroid and recenter it at (14,14)."""
+
     from scipy.ndimage import affine_transform
 
     image = image.astype(np.float64) / 255
@@ -123,41 +123,32 @@ def build_split_mnist_tasks(
     validation_fraction: float = 0.10,
     row_digests: dict[int, dict[str, str]] | None = None,
 ) -> Tuple[Task, ...]:
-    """Build the task-incremental Split-MNIST tasks.
+    """Build the Split-MNIST tasks."""
 
-    `limit` caps how many tasks are built. It deliberately does not go through
-    `cfg.num_tasks`, which also sizes the replay-bank context vector's task
-    one-hot (see `hibacaml/control/replay_bank.py`).
-
-    Each task's validation split is carved from its own training examples. The
-    structural audits read it; they never read test data.
-    When requested, record digests of the ordered original fit and validation row IDs.
-    """
     train_x, train_y, test_x, test_y = _load_mnist_arrays()
     task_count = cfg.num_tasks if limit is None else min(cfg.num_tasks, limit)
 
     tasks = []
     for task_id, classes in enumerate(TASK_CLASS_PAIRS[:task_count]):
-        train_mask = np.isin(train_y, np.asarray(classes))
+        pair_rows = np.flatnonzero(np.isin(train_y, classes))
         test_mask = np.isin(test_y, np.asarray(classes))
-        task_x, task_y = train_x[train_mask], train_y[train_mask]
         fit, validation = _stratified_train_validation_indices(
-            task_y,
+            train_y[pair_rows],
             validation_fraction=validation_fraction,
             seed=cfg.seed + task_id,
         )
+        fit, validation = pair_rows[fit], pair_rows[validation]
         if row_digests is not None:
-            original = np.flatnonzero(train_mask)
             row_digests[task_id] = {
-                "fit_rows_sha256": fingerprint(original[fit]),
-                "validation_rows_sha256": fingerprint(original[validation]),
+                "fit_rows_sha256": fingerprint(fit),
+                "validation_rows_sha256": fingerprint(validation),
             }
         task = _make_task(
             task_id,
             classes,
             cfg,
-            train=(task_x[fit], task_y[fit]),
-            validation=(task_x[validation], task_y[validation]),
+            train=(train_x[fit], train_y[fit]),
+            validation=(train_x[validation], train_y[validation]),
             test=(test_x[test_mask], test_y[test_mask]),
             shuffle_seed=cfg.seed + task_id,
         )
@@ -181,6 +172,7 @@ def build_full_mnist_task(
     split_seed: int | None = None,
 ) -> Task:
     """Build one ten-class MNIST task with a held-out validation split."""
+
     if cfg.task_local_heads:
         raise ValueError("Full-MNIST requires task_local_heads=False")
     split_seed = cfg.seed if split_seed is None else int(split_seed)
