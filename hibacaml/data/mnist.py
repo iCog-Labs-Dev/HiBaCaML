@@ -79,8 +79,13 @@ def _router_pixels(images, *, deskew):
     return features
 
 
-def router_profile(mode, patch_size):
+def router_profile(mode, patch_size, *, seed=0, centroids_per_support=20):
     """Build a 20-centroid tangent profile, accepting earlier study labels on input."""
+
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("seed must be an integer in [0, 2**32)")
+    if type(centroids_per_support) is not int or centroids_per_support < 1:
+        raise ValueError("centroids_per_support must be a positive integer")
     mode = _MODE_FROM_STUDY_LABEL.get(mode, mode)
     patch_size = tuple(patch_size)
     if mode not in _STUDY_LABELS:
@@ -96,7 +101,8 @@ def router_profile(mode, patch_size):
         feature_dim=784, encode=partial(_router_pixels, deskew=extended),
         tangents=partial(image_tangents, image_shape=(28, 28, 1),
                          background=float(_normalize_images(np.uint8(0))), extended=extended),
-        bounds=bounds, seed_prefix=(0, ROUTER_HISTORIES[patch_size][1], 0, 1), centroids_per_support=20,
+        bounds=bounds, seed_prefix=(seed, ROUTER_HISTORIES[patch_size][1], 0, 1),
+        centroids_per_support=centroids_per_support,
         identity_aliases=({"mode": _STUDY_LABELS[mode]},),
     )
 

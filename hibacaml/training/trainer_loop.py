@@ -160,7 +160,14 @@ class TrainerLoopMixin:
         evaluate_train_each_epoch: bool = False,
         on_epoch_end: Optional[Callable[["HiBaCaMLTrainer", Task, int], None]] = None,
         collect_examples: bool = False,
+        completion_reporter: Optional[Callable[["HiBaCaMLTrainer", Task], Dict[str, object]]] = None,
     ) -> TaskSummary:
+        """Train one task. A `completion_reporter(trainer, task)` replaces the completion
+        evaluation pass and returns the summary metrics `accuracy`, `mean_loss`,
+        `best_old_accuracy` and `support_entropy`."""
+
+        if completion_reporter is not None and collect_examples:
+            raise ValueError("collect_examples applies only to the built-in completion pass")
         if task.task_id not in self.persistent_state.current_support:
             if self.cfg.exact_search.enable_exact_search:
                 support, phi = self.exact_search.boundary_search(task.task_id)
@@ -231,8 +238,11 @@ class TrainerLoopMixin:
         # advances the RNG (one split per batch); with `collect_examples` runners keep
         # its reports and example arrays instead of evaluating again.
         reports: Dict[int, Dict[str, object]] = {}
-        extra = {"collect_examples": True, "reports": reports} if collect_examples else {}
-        metrics = self.evaluate_task(task.task_id, refresh_certificates=False, **extra)
+        if completion_reporter is None:
+            extra = {"collect_examples": True, "reports": reports} if collect_examples else {}
+            metrics = self.evaluate_task(task.task_id, refresh_certificates=False, **extra)
+        else:
+            metrics = completion_reporter(self, task)
         self.completion_reports = reports
         summary = TaskSummary(
             task_id=task.task_id,
