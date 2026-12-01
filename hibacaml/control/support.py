@@ -21,10 +21,6 @@ def default_nonshared_support(cfg: HiBaCaMLConfig) -> Tuple[int, ...]:
     return tuple(candidate_nonshared_pool(cfg)[: cfg.column_pool.topk_nonshared])
 
 
-def _full_support(pool: ColumnPoolConfig, nonshared: Sequence[int]) -> Tuple[int, ...]:
-    return tuple(sorted(pool.shared_indices + tuple(nonshared)))
-
-
 @lru_cache(maxsize=1024)
 def _support_mask(pool: ColumnPoolConfig, full_support: Tuple[int, ...]) -> jnp.ndarray:
     """Candidate scoring rebuilds the same masks; the pool is frozen, so memoize."""
@@ -34,7 +30,7 @@ def _support_mask(pool: ColumnPoolConfig, full_support: Tuple[int, ...]) -> jnp.
 
 def build_full_support(cfg: HiBaCaMLConfig, nonshared: Sequence[int]) -> Tuple[int, ...]:
     """Return the sorted support including always-on shared columns."""
-    return _full_support(cfg.column_pool, nonshared)
+    return tuple(sorted(cfg.column_pool.shared_indices + tuple(nonshared)))
 
 
 def support_mask_from_nonshared(
@@ -42,7 +38,7 @@ def support_mask_from_nonshared(
     nonshared: Sequence[int],
 ) -> jnp.ndarray:
     """Return a boolean-valued support vector with shared columns forced on."""
-    return _support_mask(cfg.column_pool, _full_support(cfg.column_pool, nonshared))
+    return _support_mask(cfg.column_pool, build_full_support(cfg, nonshared))
 
 
 def enumerate_nonshared_supports(cfg: HiBaCaMLConfig) -> Tuple[Tuple[int, ...], ...]:

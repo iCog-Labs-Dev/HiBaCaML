@@ -422,42 +422,29 @@ class ExactSearchService:
             task_id=task_id,
         )
 
-        # Score 1-hop neighbours (local stream).
-        local_neighbors = tuple(one_swap_neighbors(self.cfg, original_nonshared))
-        local_scored: List[_ScoredCandidate] = []
-        if local_neighbors:
-            objectives = self._objectives_in_chunks(task_id, local_neighbors, bundle)
-            for neighbor, objective in zip(local_neighbors, objectives):
-                local_scored.append(
-                    self._penalise_total(
-                        base_total=float(objective["total"]),
-                        candidate=neighbor,
-                        original=original_nonshared,
-                        task_id=task_id,
-                    )
+        def best_candidate(candidates):
+            if not candidates:
+                return None
+            objectives = self._objectives_in_chunks(task_id, candidates, bundle)
+            scored = [
+                self._penalise_total(
+                    base_total=float(objective["total"]),
+                    candidate=candidate,
+                    original=original_nonshared,
+                    task_id=task_id,
                 )
-        local_best = min(local_scored, key=lambda c: c.penalised_total) if local_scored else None
+                for candidate, objective in zip(candidates, objectives)
+            ]
+            return min(scored, key=lambda c: c.penalised_total, default=None)
 
-        # Score replay-bank candidates.
+        local_best = best_candidate(one_swap_neighbors(self.cfg, original_nonshared))
         replay_candidates = self._propose_from_bank(
             task_id,
             original_nonshared,
             k=int(cfg.replay_topk),
             full_support=full_support,
         )
-        replay_scored: List[_ScoredCandidate] = []
-        if replay_candidates:
-            objectives = self._objectives_in_chunks(task_id, replay_candidates, bundle)
-            for candidate, objective in zip(replay_candidates, objectives):
-                replay_scored.append(
-                    self._penalise_total(
-                        base_total=float(objective["total"]),
-                        candidate=candidate,
-                        original=original_nonshared,
-                        task_id=task_id,
-                    )
-                )
-        replay_best = min(replay_scored, key=lambda c: c.penalised_total) if replay_scored else None
+        replay_best = best_candidate(replay_candidates)
 
         # Double-baseline acceptance.
         accepted_source = "original"
@@ -569,20 +556,11 @@ class ExactSearchService:
             )
             support_rows = rank_support_rows(self.cfg, [*support_rows, *reserve_rows])
 
-        support_rows.sort(key=lambda row: row.posterior_energy)
-        # Rank once, then take the shortlist off the ranked list: the sliced rows
-        # carry the same 0..N-1 ranks they were previously rebuilt with.
-        shortlist_ranks = {
-            row.nonshared: rank
-            for rank, row in enumerate(
-                support_rows[: self.cfg.exact_search.boundary_shortlist]
-            )
-        }
-        support_rows = [
-            replace(row, shortlist_rank=shortlist_ranks.get(row.nonshared, -1))
-            for row in support_rows
+        shortlisted = [
+            replace(row, shortlist_rank=rank)
+            for rank, row in enumerate(support_rows[: self.cfg.exact_search.boundary_shortlist])
         ]
-        shortlisted = support_rows[: self.cfg.exact_search.boundary_shortlist]
+        support_rows[:len(shortlisted)] = shortlisted
         controller_rows: List[ControllerSearchRow] = []
         best_row = None
         for support_row in shortlisted:

@@ -130,17 +130,17 @@ class SupportScorer:
         *,
         batch_size: Optional[int] = None,
     ):
+        if max_batches <= 0 or (batch_size is not None and batch_size <= 0):
+            return None
         pieces = []
         remaining = batch_size
-        for idx, batch in enumerate(loader):
-            if idx >= max_batches:
-                break
-            if remaining is not None:
-                if remaining <= 0:
-                    break
-                batch = self._slice_batch(batch, remaining)
-                remaining -= int(batch["x"].shape[0])
+        for batch in loader:
+            batch = self._slice_batch(batch, remaining)
             pieces.append(batch)
+            if remaining is not None:
+                remaining -= int(batch["x"].shape[0])
+            if len(pieces) >= max_batches or remaining == 0:
+                break
         if not pieces:
             return None
         if len(pieces) == 1:
@@ -174,29 +174,10 @@ class SupportScorer:
         remainder = max(0, target_size - per_source * len(prior_batches))
 
         fragments = []
-        for idx, (prev_task_id, _) in enumerate(prior_batches):
+        # Each share fits in its task's first validation batch.
+        for idx, (prev_task_id, batch) in enumerate(prior_batches):
             take = per_source + (1 if idx < remainder else 0)
-            remaining = take
-            pieces = []
-            for batch in trainer.task(prev_task_id).loader(AUDIT_SPLIT):
-                take_now = min(remaining, int(batch["x"].shape[0]))
-                if take_now <= 0:
-                    continue
-                pieces.append(
-                    {key: jnp.asarray(value[:take_now]) for key, value in batch.items()}
-                )
-                remaining -= take_now
-                if remaining <= 0:
-                    break
-            if not pieces:
-                continue
-            if len(pieces) == 1:
-                fragment = pieces[0]
-            else:
-                fragment = {
-                    key: jnp.concatenate([piece[key] for piece in pieces], axis=0)
-                    for key in pieces[0]
-                }
+            fragment = {key: jnp.asarray(value[:take]) for key, value in batch.items()}
             fragments.append((prev_task_id, fragment))
         return tuple(fragments)
 
