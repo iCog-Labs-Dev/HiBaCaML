@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+import jax
 import jax.numpy as jnp
 
-from fabricpc.core.types import NodeInfo, NodeState
+from fabricpc.core.types import NodeInfo, NodeParams, NodeState
+
+
+def initialize_empty_params(
+    key: jax.Array,
+    node_shape: Tuple[int, ...],
+    input_shapes: Dict[str, Tuple[int, ...]],
+    weight_init=None,
+    config: Optional[Dict[str, Any]] = None,
+) -> NodeParams:
+    """FabricPC initializer for nodes without trainable parameters."""
+    return NodeParams(weights={}, biases={})
+
 
 def apply_activation(node_info: NodeInfo, x: jnp.ndarray) -> jnp.ndarray:
     activation = node_info.activation
