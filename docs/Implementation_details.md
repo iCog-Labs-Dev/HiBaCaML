@@ -5,19 +5,22 @@ The implementation documentation is split by the question it answers:
 | Document | Read it for |
 |---|---|
 | [ALGORITHM.md](ALGORITHM.md) | What the method does and how it maps to the HiBaCaML/ColBa papers: columns and shells, certificates, the composer and hierarchy losses, the MNIST support controller, the CIFAR-10 mechanisms, deviations from the papers, and pseudocode. |
-| [CODE_STRUCTURE.md](CODE_STRUCTURE.md) | Every module and what it owns, the order of operations in one training update, how a run flows through the code, the two learners (backprop and predictive coding), and a suggested reading order. |
+| [CODE_STRUCTURE.md](CODE_STRUCTURE.md) | Module responsibilities, the order of operations in one training update, runner dispatch, and the backprop and predictive-coding learners. |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | The four runners (Split-MNIST, Full-MNIST, Full-CIFAR-10, Split-CIFAR-10): data, configuration, how to run them, what they write, and reference results. |
 | [COLUMN_REUSE_AND_SHELL_ADAPTATION.md](COLUMN_REUSE_AND_SHELL_ADAPTATION.md) | The Split-CIFAR-10 controllers in full: exact write protection, restricted column reuse at task boundaries, and audited shell adaptation during training. |
-| [SUPPORT_ROUTER.md](SUPPORT_ROUTER.md) | How the shared router selects a saved column support from an image, and how to configure and evaluate it in Split-MNIST backprop, the only runner currently using it. |
+| [SUPPORT_ROUTER.md](SUPPORT_ROUTER.md) | How the shared router selects a saved support from an image, and how to configure and reload it in Split-MNIST. |
 
-Quick start:
+## Running the experiments
 
 ```bash
 pip install -r requirements.txt
-python -m experiments.split_mnist                 # Split-MNIST (settings at the top of the file)
+python -m experiments.split_mnist --seed 0        # Split-MNIST Class-IL (GPU, JIT enabled)
 python -m experiments.mnist                       # Full-MNIST
-python -m experiments.cifar --seed 0              # Full-CIFAR-10 (GPU)
-python -m experiments.split_cifar --seed 0        # Split-CIFAR-10 (GPU)
+python -m experiments.cifar --seed 0              # Full-CIFAR-10 (GPU, JIT enabled)
+python -m experiments.split_cifar --seed 0        # Split-CIFAR-10 Task-IL (GPU, JIT enabled)
 ```
 
-Each run writes its records under `runs/`.
+Each invocation creates a timestamped directory under `runs/`. Split-MNIST and the two CIFAR entry points accept `--seed` (default 0). Full-MNIST reads its seed and learner from its file settings.
+
+- **Split-MNIST** defaults to ten-way Class-IL with flattened inputs, backprop, a live training-support teacher and physical shell swaps. At inference a deskewed extended-tangent router with 20 prototypes per support selects columns from the image alone. Each boundary saves a paired checkpoint and router bank. Set `PROTOCOL = "task_il"` for supplied-support binary testing with backprop or predictive coding. [Router settings and reload example](SUPPORT_ROUTER.md)
+- **Split-CIFAR** uses binary Task-IL with supplied supports at test time. Its default trains with restricted reuse, structural edits and promotions enabled, and role relabelling. Both split runners expose `SHELL_EDIT_MODE` in their settings blocks. [CIFAR controls](COLUMN_REUSE_AND_SHELL_ADAPTATION.md)
