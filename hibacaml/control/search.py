@@ -26,6 +26,7 @@ from hibacaml.control.ranking import (
     reserve_recruitment_diagnostic,
 )
 from hibacaml.control.scoring import SupportScorer
+from hibacaml.control.role_shells import RoleShellController
 from hibacaml.control.support import (
     build_full_support,
     enumerate_nonshared_supports,
@@ -680,14 +681,21 @@ class ExactSearchService:
         round_index = 1 + len(
             {row.round_index for row in self.trainer.persistent_state.demotion_swap_tables.get(task_id, [])}
         )
+        # A label-only edit can affect this audit through refreshed certificates.
+        # Compare both alternatives after the same observation of the training state.
+        roles = isinstance(self.trainer.shell_controller, RoleShellController)
+        baseline = self.trainer
+        if roles:
+            baseline = self.trainer.clone()
+            baseline.certificate_controller.refresh_certificates(baseline.params, final_state, baseline.persistent_state)
         baseline_objective = self.scorer.objective(
-            self.trainer,
+            baseline,
             task_id,
             current_support,
             bundle,
             refresh_certificates=False,
         )
-        baseline_semantic = self._audited_semantic_penalty(self.trainer, current_support)
+        baseline_semantic = self._audited_semantic_penalty(baseline, current_support)
         baseline_total = float(baseline_objective["total"] + baseline_semantic)
         rows: List[DemotionSwapAuditRow] = []
         best_row = None
@@ -704,13 +712,16 @@ class ExactSearchService:
                     outer_index=int(candidate["outer_index"]),
                 )
                 clone.persistent_state.params = clone.params
-                clone._bump_params_revision()
+                if roles:
+                    clone.certificate_controller.refresh_certificates(clone.params, final_state, clone.persistent_state)
+                else:
+                    clone._bump_params_revision()
                 candidate_objective = self.scorer.objective(
                     clone,
                     task_id,
                     current_support,
                     bundle,
-                    refresh_certificates=True,
+                    refresh_certificates=not roles,
                     cache_audit=False,
                 )
                 candidate_semantic = self._audited_semantic_penalty(clone, current_support)
@@ -745,7 +756,12 @@ class ExactSearchService:
                 outer_index=best_row.outer_index,
             )
             self.trainer.persistent_state.params = self.trainer.params
-            self.trainer._bump_params_revision()
+            if roles:
+                self.trainer.certificate_controller.refresh_certificates(
+                    self.trainer.params, final_state, self.trainer.persistent_state,
+                )
+            else:
+                self.trainer._bump_params_revision()
             rows = [
                 replace(
                     row,
