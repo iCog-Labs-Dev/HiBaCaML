@@ -62,21 +62,13 @@ def write_json(path: Path, payload: Any) -> None:
 def _rows_from_mapping(mapping: Dict[Any, Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for key, value in mapping.items():
-        base = {"key": key}
-        if isinstance(value, list):
-            for item in value:
-                if is_dataclass(item):
-                    rows.append({**base, **asdict(item)})
-                elif isinstance(item, dict):
-                    rows.append({**base, **item})
-                else:
-                    rows.append({**base, "value": item})
-        elif is_dataclass(value):
-            rows.append({**base, **asdict(value)})
-        elif isinstance(value, dict):
-            rows.append({**base, **value})
-        else:
-            rows.append({**base, "value": value})
+        items = value if isinstance(value, list) else (value,)
+        for item in items:
+            if is_dataclass(item):
+                item = asdict(item)
+            if not isinstance(item, dict):
+                item = {"value": item}
+            rows.append({"key": key, **item})
     return rows
 
 
