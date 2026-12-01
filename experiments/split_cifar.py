@@ -34,6 +34,7 @@ from hibacaml.control.reuse import (
 )
 from hibacaml.control.roles import initial_roles, validate_roles
 from hibacaml.data.cifar import task_seeds
+from hibacaml.control.shells import ROLE_RELABEL, SLOT_SWAP
 from hibacaml.experiment import (
     architecture_metadata,
     log_runtime,
@@ -70,7 +71,7 @@ SUPPORT_POLICY = "restricted_reuse"
 STRUCTURE = "on"
 PROMOTIONS = "on"
 REPLAY_SOURCE = None  # JSON run summary; required only when SUPPORT_POLICY == "replay"
-PROMOTION_REPRESENTATION = "role_relabel"  # fixed representation, not a selectable algorithm
+SHELL_EDIT_MODE = ROLE_RELABEL  # or SLOT_SWAP
 
 # 40 physical columns: 0-2 shared, 3-33 adaptive, 34-39 reserve; four nonshared active per task.
 OVERRIDES = {
@@ -188,7 +189,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
         experiment_metadata={
             "seed": int(cfg.seed),
             "condition_label": label,
-            "promotion_representation": PROMOTION_REPRESENTATION,
+            "promotion_representation": SHELL_EDIT_MODE,
             "support_policy": support_policy,
             "structure": structure,
             "promotions": effective_promotions,
@@ -209,7 +210,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
     layout = PolicyLayout.from_structure(graph, cfg)
     selector = BoundarySelector(cfg, layout, support_policy, replay_supports)
     controller = structural.StructuralController(cfg, layout, task_count=len(tasks), structure=structure,
-                                                 promotions=promotions)  # the request; it applies the override
+                                                 promotions=promotions, shell_edit_mode=SHELL_EDIT_MODE)  # the request; it applies the override
     pool = cfg.column_pool
     references = column_fingerprints(trainer.params, pool.adaptive_indices + pool.reserve_indices)
     per_task = [len(task.train_loader) * cfg.epochs_per_task for task in tasks]
@@ -219,7 +220,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
         "status": "running",
         "seed": int(cfg.seed),
         "condition_label": label,
-        "promotion_representation": PROMOTION_REPRESENTATION,
+        "promotion_representation": SHELL_EDIT_MODE,
         "support_policy": support_policy,
         "structure": structure,
         "promotions": effective_promotions,
@@ -240,14 +241,12 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
         changed = changed_leaves(params, guard)
         require(not changed, "a protected leaf changed", leaves=changed, **details)
 
-    active: Dict[str, object] = {}  # the committed condition of the task being trained
-
     def hook(t, task, epoch):
         """Guard, scheduled structural round, guard, external callback, guard; validation follows."""
         check_guard(t.params, task_id=task.task_id, epoch=epoch)
         kind = controller.due(task.task_id, epoch)
         if kind is not None:
-            controller.round(t, task, epoch, condition=active["condition"], history=selector.allocator.history,
+            controller.round(t, task, epoch, condition=condition, history=selector.allocator.history,
                              guard=guard, boundary=kind == "boundary")
             check_guard(t.params, task_id=task.task_id, epoch=epoch, stage="post_round")
         if on_epoch_end is not None:
@@ -268,7 +267,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                              f"protected_leaves={len(guard)}", component="runner")
             condition = selector.select(trainer, task, guard)
             selector.commit(trainer, tid, condition, guard)
-            active["condition"], own = condition, condition.support
+            own = condition.support
             log_progress(f"task={tid} train start support={own}", component="runner")
             summary = trainer.train_task(task, collect_examples=True, on_epoch_end=hook)
 
@@ -284,7 +283,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
             )
             # Optimizer updates, parameter edits and role changes are counted separately.
             require(counts == dict(global_step=completed, adam_count=completed,
-                                   params_revision=completed + controller.functional_installs,
+                                   params_revision=completed + controller.functional_installs + controller.swap_patches,
                                    roles_revision=controller.relabel_pairs, train_passes=cfg.epochs_per_task),
                     "boundary counts", task_id=tid, counts=counts)
             require(not state.recently_demoted, "support changes must not record dropped columns")

@@ -1,4 +1,4 @@
-"""Post-T0 write protection: which parameter coordinates an update may change, and by how much.
+"""Write protection: which parameter coordinates an update may change, and by how much.
 
 A policy never changes the forward graph or its gradients; it masks gradients
 before clipping, masks and scales the post-AdamW updates, and finally restores
@@ -24,12 +24,7 @@ FROZEN_COMPOSER_WEIGHTS = ("feature_proj", "out_proj")
 
 @dataclass(frozen=True, eq=False)
 class WritePolicy:
-    """Write permission for one training condition.
-
-    Installing any policy also freezes the stem convs and the composer's
-    feature/output maps. `unit_scales[column, position, unit]` scales the
-    post-AdamW update of each shell unit (positions B, K0.., L); 0 freezes it.
-    """
+    """Write permission for one training condition."""
 
     trainable_columns: Tuple[int, ...]
     frozen_feature_pools: Tuple[int, ...]
@@ -166,7 +161,8 @@ def frozen_leaves(params, policy: WritePolicy, layout: PolicyLayout):
     destination units all have scale 0 (the kernel leaves of scaled columns).
     """
     table = np.asarray(policy.unit_scales)
-    pools = {layout.feature_pools_by_column[c] for c in policy.frozen_feature_pools}
+    pools_by_column = layout.feature_pools_by_column
+    pools = {pools_by_column[c] for c in policy.frozen_feature_pools}
     leaves = []
     for name, node in sorted(params.nodes.items()):
         for field in ("weights", "biases"):

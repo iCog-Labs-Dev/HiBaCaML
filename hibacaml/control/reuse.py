@@ -64,10 +64,9 @@ class ColumnAllocator:
     """Unused adaptive capacity (lowest indices first) and the committed support history."""
 
     def __init__(self, pool):
-        self.adaptive = tuple(pool.adaptive_indices)
         self.own_count = int(pool.topk_nonshared)
         self.null_column = int(pool.reserve_indices[0])
-        self.unused: List[int] = list(self.adaptive)
+        self.unused: List[int] = list(pool.adaptive_indices)
         self.history: Dict[int, Tuple[int, ...]] = {}
 
     def draw(self) -> Tuple[int, ...]:
@@ -432,7 +431,7 @@ class BoundarySelector:
         start = dict(step=state.global_step, adam=adam_count(clone.opt_state), revision=state.params_revision,
                      certificates=state.certificates_revision, roles=state.roles_revision)
         roles = fingerprint(state.shell_roles)
-        references = dict(leaf_digests(clone.params, frozen_leaves(clone.params, clone.write_policy, self.layout)))
+        references = leaf_digests(clone.params, frozen_leaves(clone.params, clone.write_policy, self.layout))
         references.update(guard)
         self.accounting["trial_conditions"] += 1
         try:
