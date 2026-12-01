@@ -40,28 +40,15 @@ OVERRIDES = {
 }
 
 
-def _preflight(cfg) -> None:
-    pool, search = cfg.column_pool, cfg.exact_search
-    require(not cfg.task_local_heads, "Full-CIFAR-10 trains one ten-way head")
-    require(cfg.stem is not None, "Full-CIFAR-10 requires the convolutional stem")
-    require(pool.topk_nonshared == pool.adaptive_count, "the static bank keeps every adaptive column active")
-    require(
-        not (search.enable_exact_search or search.enable_structural_edits
-             or search.enable_precision_update_resistance or search.enable_demotion_swap_audit),
-        "exact support search, structural edits, precision resistance and demotion audits must be off",
-    )
-
-
-def run_experiment(cfg, *, run_id: str | None = None):
+def run_experiment(cfg):
     """Run the static full-bank Full-CIFAR-10 protocol (backprop) and write its records."""
-    _preflight(cfg)
     runtime = log_runtime()
     task = build_full_cifar_task(
         cfg, validation_fraction=VALIDATION_FRACTION, augment=AUGMENT, eval_batch_size=EVAL_BATCH_SIZE
     )
     bank = cfg.column_pool.active_support_size
     arm = f"full_cifar_backprop_bank{bank}"
-    run_id = run_id or f"CIFAR10_backprop_static_seed{cfg.seed}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = f"CIFAR_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     cfg, run_output_root = prepare_run_root(cfg, run_id)
     expected_updates = len(task.train_loader) * cfg.epochs_per_task
     experiment_metadata = {

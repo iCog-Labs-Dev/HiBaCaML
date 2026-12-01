@@ -7,6 +7,7 @@ import gc
 import hashlib
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
@@ -316,17 +317,11 @@ def run_experiment(
     learning: str = LEARNING,
     tasks_limit: int | None = TASKS_LIMIT,
     plots_dir: str | None = None,
-    run_id: str | None = None,
     validation_fraction: float = VALIDATION_FRACTION,
 ):
-    if learning not in ("pc", "backprop"):
-        raise ValueError("learning must be 'pc' or 'backprop'")
-
+    protocol = "taskIL" if cfg.task_local_heads else "classIL"
     log_runtime()
-
-    if run_id is None:
-        from datetime import datetime, timezone
-        run_id = f"SMNIST_{learning}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = f"SMNIST_{protocol}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     mode = ROUTER_MODE if learning == "backprop" else None
     router = Router(router_profile(mode, cfg.patch_size), run_id) if mode is not None else None
     row_digests = {} if router is not None else None

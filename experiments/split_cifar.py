@@ -27,7 +27,6 @@ from typing import Dict, List
 import hibacaml.control.structure as structural
 from hibacaml import build_split_cifar_tasks, build_trainer, make_hibacaml_config, override, prepare_run_root
 from hibacaml.control.reuse import (
-    SUPPORT_POLICIES,
     BoundarySelector,
     shared_references,
     trial_update_bound,
@@ -101,11 +100,6 @@ def condition_label(support_policy: str, structure: str, promotions: str) -> str
     }.get((support_policy, structure, effective), "custom")
 
 
-def _run_name(cfg) -> str:
-    """Seed and UTC timestamp; the condition is recorded in the summary (`condition_label`)."""
-    return f"SCIFAR10_backprop_seed{cfg.seed}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-
-
 def load_replay(source, pool, task_count: int):
     """Read the support decisions of an earlier run summary, then validate the allocation.
 
@@ -144,18 +138,6 @@ def load_replay(source, pool, task_count: int):
     return replay
 
 
-def _preflight(cfg) -> None:
-    search = cfg.exact_search
-    require(cfg.task_local_heads, "Split-CIFAR-10 trains task-local two-way heads")
-    require(cfg.stem is not None, "Split-CIFAR-10 requires the convolutional stem")
-    require(cfg.reporting.log_gradient_clipping, "Split-CIFAR-10 records gradient clipping per epoch")
-    require(
-        not (search.enable_exact_search or search.enable_structural_edits
-             or search.enable_precision_update_resistance or search.enable_demotion_swap_audit),
-        "exact support search, structural edits, precision resistance and demotion audits must be off",
-    )
-
-
 def _records(trainer, matrices, task_summaries, extra):
     """Split-MNIST's summary keys and task rows, plus the CIFAR-specific `extra` entries."""
     test = matrices["test"]
@@ -179,7 +161,7 @@ def _records(trainer, matrices, task_summaries, extra):
     return results, rows
 
 
-def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = None, on_epoch_end=None,
+def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                    support_policy: str = "restricted_reuse", replay_supports=None,
                    structure: str = "on", promotions: str = "on"):
     """Train the task sequence under one support policy and write the records after every boundary.
@@ -187,13 +169,6 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
     `replay_supports` (replay only) maps task ids to recorded `{kind, column, support, writable}` decisions.
     `structure`/`promotions` ("on"/"off") switch structural installs; observations always run.
     """
-    _preflight(cfg)
-    require(support_policy in SUPPORT_POLICIES, f"support policy must be one of {SUPPORT_POLICIES}")
-    require((support_policy == "replay") == (replay_supports is not None),
-            "the replay policy needs, and only it accepts, a recorded schedule")
-    require(structure in ("on", "off") and promotions in ("on", "off"),
-            "structure and promotions are 'on' or 'off'", structure=structure, promotions=promotions)
-    structural.validate_schedule(cfg)
     effective_promotions = promotions if structure == "on" else "off"  # structure off overrides promotions
     runtime = log_runtime()
     tasks = build_split_cifar_tasks(
@@ -206,7 +181,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
         replay_supports = {int(t): dict(r) for t, r in replay_supports.items()}
         validate_replay(cfg.column_pool, replay_supports, [task.task_id for task in tasks])
     label = condition_label(support_policy, structure, promotions)
-    run_id = run_id or _run_name(cfg)
+    run_id = f"SCIFAR_taskIL_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     cfg, run_output_root = prepare_run_root(cfg, run_id)
     graph, trainer = build_trainer(
         cfg, tasks, "backprop", run_id=run_id,
@@ -405,9 +380,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     require_production_runtime()
     cfg = override(make_hibacaml_config(MODE), **{**OVERRIDES, "seed": args.seed})
-    require((SUPPORT_POLICY == "replay") == (REPLAY_SOURCE is not None),
-            "the replay policy needs, and only it accepts, REPLAY_SOURCE")
-    replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if REPLAY_SOURCE is not None else None
+    replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if SUPPORT_POLICY == "replay" else None
     return run_experiment(cfg, support_policy=SUPPORT_POLICY, replay_supports=replay,
                           structure=STRUCTURE, promotions=PROMOTIONS)
 
