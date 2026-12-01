@@ -34,7 +34,7 @@ from hibacaml import (
 from hibacaml.config import HiBaCaMLConfig
 from hibacaml.control.replay_bank import SelectorBank
 from hibacaml.graph import create_hibacaml_structure
-from hibacaml.training import HiBaCaMLBackpropTrainer
+from hibacaml.training import HiBaCaMLBackpropTrainer, HiBaCaMLPCTrainer
 from hibacaml.training.pc import HiBaCaMLPCInference
 from hibacaml.control.shells import SLOT_SWAP, ROLE_RELABEL
 from hibacaml.training.trainer import adam_count
@@ -143,9 +143,10 @@ def load_routed_model(run_root, boundary):
     bank = Router.load(bank_path, profile=profile, history=summary["run_id"], supports=prefix, checkpoint_sha256=digest)
     graph = create_hibacaml_structure(cfg, HiBaCaMLPCInference(eta_infer=cfg.eta_infer, infer_steps=cfg.infer_steps),
                                       graph_state_initializer=FeedforwardStateInit(), shared_k_connectivity="dense")
-    trainer = HiBaCaMLBackpropTrainer(cfg, graph, payload["params"], opt_state=payload["opt_state"],
-                                      persistent_state=state, emit_run_artifacts=False, selector_bank=SelectorBank(root),
-                                      experiment_metadata=meta, run_id=summary["run_id"])
+    trainer_cls = {"backprop": HiBaCaMLBackpropTrainer, "pc": HiBaCaMLPCTrainer}[meta.get("learning", "backprop")]
+    trainer = trainer_cls(cfg, graph, payload["params"], opt_state=payload["opt_state"],
+                          persistent_state=state, emit_run_artifacts=False, selector_bank=SelectorBank(root),
+                          experiment_metadata=meta, run_id=summary["run_id"])
     return trainer, bank
 
 
@@ -231,6 +232,8 @@ def _class_il_output(trainer, bank, raw, key, work=None):
     logits = np.empty(probs.shape, np.float64)
     meta = graph.config["hibacaml"]
     zero = jnp.zeros(cfg.composer.query_dim, jnp.float32)
+    pc = isinstance(trainer, HiBaCaMLPCTrainer)
+    readout = trainer._programs["routed_readout"] if pc else trainer._run_evaluation_inference
     for index, support in enumerate(decision.catalogue):
         rows = np.flatnonzero(decision.choices == index)
         if not len(rows):
@@ -243,12 +246,15 @@ def _class_il_output(trainer, bank, raw, key, work=None):
             x = _normalize_images(raw[ids])
             x = np.pad(x, ((0, cfg.batch_size - len(ids)), (0, 0), (0, 0), (0, 0)), mode="edge")
             clamps = build_single_support_clamps(graph, {"x": x}, zero, mask, certs, include_targets=False)
-            state = trainer._run_evaluation_inference(trainer.params, clamps, jax.random.fold_in(group_key, chunk))
+            output = readout(trainer.params, clamps, jax.random.fold_in(group_key, chunk))
             if work is not None:
                 work["test_batches"] += 1
                 work["test_observations"] += len(ids)
                 work["padding_rows"] += cfg.batch_size - len(ids)
-            pooled, correction, probability = (np.asarray(state.nodes[name].z_mu)[:len(ids)] for name in
+            if pc:
+                probs[ids], logits[ids] = (np.asarray(value)[:len(ids)] for value in output)
+                continue
+            pooled, correction, probability = (np.asarray(output.nodes[name].z_mu)[:len(ids)] for name in
                 (meta["pooled_logits_node"], meta["composer_node"], graph.task_map["y"]))
             require(pooled.shape == correction.shape == probability.shape == (len(ids), cfg.output_dim),
                     "unexpected classifier output shape")
@@ -639,7 +645,7 @@ def run_experiment(
     runtime = log_runtime()
     run_id = f"SMNIST_{protocol}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     router = None
-    if learning == "backprop" and ROUTER_MODE is not None:
+    if ROUTER_MODE is not None and (not cfg.task_local_heads or learning == "backprop"):
         profile = router_profile(ROUTER_MODE, cfg.patch_size, seed=cfg.seed, centroids_per_support=PROTOTYPES_PER_SUPPORT)
         router = Router(profile, run_id)
     row_digests = {} if router is not None else None
@@ -651,8 +657,9 @@ def run_experiment(
     cfg, run_output_root = prepare_run_root(cfg, run_id)
     meta = {"validation_fraction": validation_fraction}
     if not cfg.task_local_heads:
-        meta.update(protocol="split_mnist_end_to_end_class_il_v1", training_support="teacher", test_support="image_only",
-                    composer_query="zero", readout="global_ten_way", model_seed=cfg.seed, evaluation_seed=0,
+        meta.update(protocol="split_mnist_end_to_end_class_il_v1", learning=learning,
+                    training_support="teacher", test_support="image_only", composer_query="zero",
+                    readout="global_ten_way", model_seed=cfg.seed, evaluation_seed=0,
                     router_mode=ROUTER_MODE, prototypes_per_support=PROTOTYPES_PER_SUPPORT, shell_edit_mode=SHELL_EDIT_MODE)
     _, trainer = build_trainer(cfg, tasks, learning, run_id=run_id, experiment_metadata=meta)
     if SHELL_EDIT_MODE == ROLE_RELABEL:

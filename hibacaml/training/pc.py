@@ -18,6 +18,7 @@ from fabricpc.core.scaling import scale_input_grads, scale_inputs, scale_weight_
 from fabricpc.core.state_ops import update_node_in_state
 from fabricpc.graph_initialization.state_initializer import initialize_graph_state
 
+from hibacaml.nodes.common import slot_inputs, sum_inputs
 from hibacaml.nodes.composer import composer_details
 from hibacaml.training.shared import (
     composer_context,
@@ -262,6 +263,28 @@ def _run_inference_step(params, clamps, structure, rng_key):
     return run_inference(params, init_state, clamps, structure)
 
 
+def _routed_readout(params, clamps, structure, rng_key):
+    """Return the target-free head probabilities and their pre-softmax scores."""
+    head = structure.task_map["y"]
+    inference = structure.config["inference"]
+    scale = structure.nodes[head].node_info.node_config["correction_scale"]
+    batch_size = clamps[structure.task_map["x"]].shape[0]
+    state = initialize_graph_state(structure, batch_size, rng_key, clamps=clamps, params=params)
+
+    def head_logits(state):
+        inputs = _scaled_inputs(head, state, structure)
+        return sum_inputs(slot_inputs(inputs, "base")) + scale * sum_inputs(slot_inputs(inputs, "correction"))
+
+    def sweep(_, carry):
+        state, _ = carry
+        # The head reads these latents before the sweep updates them.
+        logits = head_logits(state)
+        return inference.inference_step(params, state, clamps, structure, inference.config), logits
+
+    state, logits = jax.lax.fori_loop(0, inference.config["infer_steps"], sweep, (state, head_logits(state)))
+    return state.nodes[head].z_mu, logits
+
+
 def _pc_gradient_step(params, clamps, structure, rng_key):
     final_state = _run_inference_step(params, clamps, structure, rng_key)
     grads = compute_local_weight_gradients(params, final_state, structure)
@@ -337,6 +360,9 @@ class HiBaCaMLPCTrainer(HiBaCaMLTrainer):
                 structure,
                 rng_key,
             )
+        )
+        programs["routed_readout"] = jax.jit(
+            lambda params, clamps, key: _routed_readout(params, clamps, structure, key)
         )
         programs.update(
             build_evaluation_programs(
