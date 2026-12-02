@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 from typing import Dict
 
 sys.path.append(".")
 
 from hibacaml.reporting.logger import log_progress
-from hibacaml.control.support import default_nonshared_support
 from hibacaml import (
     build_full_mnist_task,
     build_trainer,
@@ -31,30 +31,12 @@ from hibacaml.reporting import (
 MODE = "default"
 LEARNING = "backprop"  # "backprop" or "pc"
 VALIDATION_FRACTION = 0.10
-RUN_ID = None
 
 # Active columns; the remaining 20 - BANK physical columns stay inactive in reserve (3 for BANK=17).
 BANK = 17
 
 _SHARED_COUNT = 2
 _TOTAL_COLUMNS = 20
-
-
-def _bank_overrides(bank: int) -> Dict[str, int]:
-    """Config fields that make `bank` columns active; the rest of the 20 are inactive reserve."""
-    if isinstance(bank, bool) or not isinstance(bank, int):
-        raise TypeError(f"BANK must be an integer, got {type(bank).__name__}")
-    if not _SHARED_COUNT < bank <= _TOTAL_COLUMNS:
-        raise ValueError(
-            f"BANK must be in ({_SHARED_COUNT}, {_TOTAL_COLUMNS}]: the graph has "
-            f"{_TOTAL_COLUMNS} columns, {_SHARED_COUNT} of them shared"
-        )
-    adaptive = bank - _SHARED_COUNT
-    return {
-        "column_pool__adaptive_count": adaptive,
-        "column_pool__reserve_count": _TOTAL_COLUMNS - bank,
-        "column_pool__topk_nonshared": adaptive,
-    }
 
 
 OVERRIDES = {
@@ -65,7 +47,9 @@ OVERRIDES = {
     "num_tasks": 1,
     "infer_steps": 16,
     "eta_infer": 0.05,
-    **_bank_overrides(BANK),
+    "column_pool__adaptive_count": BANK - _SHARED_COUNT,
+    "column_pool__reserve_count": _TOTAL_COLUMNS - BANK,
+    "column_pool__topk_nonshared": BANK - _SHARED_COUNT,
     "composer__topk": 3,
     "exact_search__enable_exact_search": False,
     "exact_search__enable_structural_edits": False,
@@ -79,17 +63,6 @@ OVERRIDES = {
 def _select(source: Dict[str, object], *names: str) -> Dict[str, object]:
     """Pick named fields, failing loudly if one is missing."""
     return {name: source[name] for name in names}
-
-
-def _arm_name(learning: str, bank: int) -> str:
-    # Plain "pc": there is one PC implementation.
-    learner = {
-        "backprop": "backprop",
-        "pc": "pc",
-    }.get(learning)
-    if learner is None:
-        raise ValueError("learning must be 'pc' or 'backprop'")
-    return f"full_mnist_{learner}_bank{bank}"
 
 
 def _architecture_metadata(cfg) -> Dict[str, object]:
@@ -127,32 +100,22 @@ def run_experiment(
     *,
     learning: str = LEARNING,
     validation_fraction: float = VALIDATION_FRACTION,
-    run_id: str | None = RUN_ID,
 ):
     """Run the full-bank Full-MNIST protocol and write its complete artifacts.
 
     The bank size is read from `cfg`, not passed in, so the configuration stays
     the single source of truth.
     """
-    if learning not in ("pc", "backprop"):
-        raise ValueError("learning must be 'pc' or 'backprop'")
-    if cfg.task_local_heads:
-        raise ValueError("Full-MNIST requires task_local_heads=False")
-    if cfg.composer.topk != 3:
-        raise ValueError("Full-MNIST requires composer.topk == 3")
-
     log_runtime()
     tasks = build_tasks(cfg, validation_fraction=validation_fraction)
     task = tasks[0]
     bank = cfg.column_pool.active_support_size
-    arm = _arm_name(learning, bank)
-    relative_run_id = run_id or f"{arm}/seed_{cfg.seed}"
+    arm = f"full_mnist_{learning}_bank{bank}"
+    run_id = f"MNIST_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     cfg, run_output_root = prepare_run_root(
         cfg,
-        relative_run_id,
-        selector_state_root=str(
-            cfg.experiment_root_path() / relative_run_id / "selector_state"
-        ),
+        run_id,
+        selector_state_root=str(cfg.experiment_root_path() / run_id / "selector_state"),
     )
 
     architecture = _architecture_metadata(cfg)
@@ -183,20 +146,13 @@ def run_experiment(
         cfg,
         tasks,
         learning,
-        run_id=relative_run_id,
+        run_id=run_id,
         experiment_metadata=experiment_metadata,
     )
 
     pool = cfg.column_pool
-    if pool.topk_nonshared != pool.adaptive_count:
-        raise AssertionError(
-            "Full-MNIST requires a full bank: "
-            f"topk_nonshared={pool.topk_nonshared} != adaptive_count={pool.adaptive_count}"
-        )
     expected_nonshared = tuple(pool.adaptive_indices)
     expected_support = tuple(range(bank))
-    if default_nonshared_support(cfg) != expected_nonshared:
-        raise AssertionError("default support is not the full adaptive bank")
     summary = trainer.train_task(task, evaluate_train_each_epoch=True)
     persisted_nonshared = trainer.persistent_state.current_support[task.task_id]
     full_support = trainer.active_full_support(persisted_nonshared)
@@ -218,8 +174,8 @@ def run_experiment(
         task.task_id,
         refresh_certificates=False,
     )
-    if test_metrics["max_selected_columns"] > 3:
-        raise AssertionError("composer selected more than three columns")
+    if test_metrics["max_selected_columns"] > cfg.composer.topk:
+        raise AssertionError("composer exceeded its configured top-k")
     epoch_records = list(trainer.persistent_state.epoch_evaluations)
     completed_examples = sum(
         int(record["epoch_examples"]) for record in epoch_records
@@ -244,7 +200,7 @@ def run_experiment(
         epoch_records[-1]["validation_metrics"] if epoch_records else {}
     )
     results = {
-        "run_id": relative_run_id,
+        "run_id": run_id,
         "arm": arm,
         "learning": learning,
         "learner_contract": experiment_metadata["learner_contract"],

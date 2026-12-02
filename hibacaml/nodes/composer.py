@@ -16,6 +16,7 @@ from fabricpc.nodes.base import NodeBase, SlotSpec
 from hibacaml.nodes.common import (
     apply_activation,
     finalize_state,
+    initialize_empty_params,
     slot_inputs,
     sum_inputs,
 )
@@ -38,6 +39,7 @@ def _composer_gates(
     node_config: Dict[str, Any],
 ):
     """Shared composer core: gate probabilities, priors, and the correction vector."""
+
     active_mask = (jnp.linalg.norm(features, axis=-1) + jnp.linalg.norm(certs, axis=-1)) > 1e-8
     active_count = jnp.maximum(jnp.sum(active_mask.astype(features.dtype), axis=-1, keepdims=True), 1.0)
     uniform_prior = active_mask.astype(features.dtype) / active_count
@@ -95,6 +97,7 @@ def composer_details(
     node_config: Dict[str, Any],
 ) -> Dict[str, jnp.ndarray]:
     """Composer computation plus the auxiliary penalty and reported diagnostics."""
+    
     correction, gate_probs, prior_probs, active_mask = _composer_gates(
         params, features, certs, query, node_config
     )
@@ -291,15 +294,7 @@ class ScaledAddNode(NodeBase):
             "correction": SlotSpec(name="correction", is_multi_input=True),
         }
 
-    @staticmethod
-    def initialize_params(
-        key: jax.Array,
-        node_shape: Tuple[int, ...],
-        input_shapes: Dict[str, Tuple[int, ...]],
-        weight_init=None,
-        config: Optional[Dict[str, Any]] = None,
-    ) -> NodeParams:
-        return NodeParams(weights={}, biases={})
+    initialize_params = staticmethod(initialize_empty_params)
 
     @staticmethod
     def forward(

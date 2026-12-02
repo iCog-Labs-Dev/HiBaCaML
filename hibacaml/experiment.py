@@ -35,18 +35,10 @@ def prepare_run_root(
     *,
     selector_state_root: Optional[str] = None,
 ) -> Tuple[HiBaCaMLConfig, Path]:
-    """Create an exclusive run directory and re-root the config onto it.
-
-    Refusing an existing directory is deliberate: run bundles are evidence, so a
-    new run never writes over an old one.
-    """
+    """Create an exclusive run directory and re-root the config onto it."""
+    
     run_output_root = cfg.experiment_root_path() / run_id
-    if run_output_root.exists():
-        raise FileExistsError(
-            f"run directory already exists: {run_output_root} "
-            "(choose a new run_id for a new declared protocol)"
-        )
-    run_output_root.mkdir(parents=True)
+    run_output_root.mkdir(parents=True, exist_ok=False)
     cfg = dataclasses.replace(
         cfg,
         reporting=dataclasses.replace(

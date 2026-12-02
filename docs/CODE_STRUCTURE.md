@@ -1,10 +1,10 @@
 # HiBaCaML: Code Structure
 
-This document lists every module, what it owns, and how a run flows through them.
-The method itself is explained in [ALGORITHM.md](ALGORITHM.md); the runners, their
-settings and how to launch them are in [EXPERIMENTS.md](EXPERIMENTS.md); the
-Split-CIFAR-10 controllers are specified in
-[COLUMN_REUSE_AND_SHELL_ADAPTATION.md](COLUMN_REUSE_AND_SHELL_ADAPTATION.md).
+This guide maps the implementation modules to the four experiment runners. For the
+learning rules, runner settings, image router and Split-CIFAR-10 controllers, see
+[Algorithm](ALGORITHM.md), [Experiments](EXPERIMENTS.md),
+[Support router](SUPPORT_ROUTER.md) and
+[Column reuse and shell adaptation](COLUMN_REUSE_AND_SHELL_ADAPTATION.md).
 
 ## 1. Modules
 
@@ -31,7 +31,9 @@ Split-CIFAR-10 controllers are specified in
 `hibacaml/data/mnist.py`
 : Loads and normalizes MNIST and builds the Split-MNIST tasks
   (`build_split_mnist_tasks`) and the single ten-class Full-MNIST task
-  (`build_full_mnist_task`). MNIST reuses one fixed shuffle order on every pass.
+  (`build_full_mnist_task`). MNIST reuses one fixed fit shuffle order on every pass.
+  `router_profile` supplies the MNIST pixel encoder, tangent basis and fit seed
+  to the shared image router. Deskewing is confined to the extended-tangent profile.
 
 `hibacaml/data/cifar.py`
 : Loads CIFAR-10 and builds the Split-CIFAR-10 tasks (`build_split_cifar_tasks`)
@@ -47,12 +49,14 @@ Split-CIFAR-10 controllers are specified in
 
 ### 1.2 Graph and nodes
 
-
 `hibacaml/graph/builder.py`
 : Builds the static FabricPC graph and initializes persistent HiBaCaML state:
   the optional convolutional stem, patch tokens, each column's B/K/L shell nodes,
   feature pool, gates and logits, the composer and the hierarchy heads. The
-  `shared_k_connectivity` option is `dense` (default) or `kernel-only`.
+  builder uses an ordered node list for initialization and a name lookup for wiring
+  the lateral edges and readouts. The builder fixes `shared_k_connectivity` at
+  construction. The default is `dense`. Split-CIFAR-10 uses `kernel-only` for
+  the kernel units of its shared K nodes.
   `column_logits` uses `LinearExplicitGrad` because it has a single input edge
   and an identity activation under unit-precision Gaussian energy, so its
   explicit derivative reproduces autodiff exactly. It passes
@@ -77,20 +81,29 @@ Split-CIFAR-10 controllers are specified in
 
 `hibacaml/nodes/energy.py` and `hibacaml/nodes/common.py`
 : The weighted cross-entropy energy used by the output and hierarchy heads, and
-  small node helpers.
+  shared node helpers. `initialize_empty_params` supplies the parameter-free
+  initializer for the patch tokenizer, elementwise gates and scaled output adder.
 
 ### 1.3 Control
 
-The MNIST support controller is `support.py`, `ranking.py`, `scoring.py`,
-`replay_bank.py`, `search.py` and `shells.py`; it runs when exact search and
-structural edits are enabled (Split-MNIST). The Split-CIFAR-10 controllers are
-`roles.py`, `reuse.py` and `structure.py`; they never import the MNIST search
-stack directly. `certificates.py` serves both.
+Split-MNIST selects training supports with its exact-search teacher and applies
+per-update shell edits. Separate configuration switches govern search and edits.
+Split-CIFAR-10 selects supports with `BoundarySelector` and schedules
+`StructuralController` from an epoch hook. Both use `CertificateController`.
 
 `hibacaml/control/support.py`
 : Encodes support-set arithmetic: shared-column inclusion, support masks,
   adaptive support enumeration, reserve recruitment candidates, and one-swap
-  neighbors.
+  neighbors. `build_full_support` is the common entry point for the sorted
+  tuple that includes the shared columns. Mask construction uses that tuple as
+  part of its cache key.
+
+`hibacaml/control/router.py`
+: Image-only inference support selection. `Router.acquire` fits one bank entry
+  from current-task fit inputs using the representation in its `RouterProfile`.
+  `Router.route` scores the saved supports in lexicographic order and returns
+  that catalogue, scores, choices and margins. Banks are saved in acquisition
+  order and bound to a model checkpoint. Split-MNIST Class-IL uses the router with either learner.
 
 `hibacaml/control/certificates.py`
 : `CertificateController` — certificate observation of the graph's shells: shell-EMA
@@ -104,8 +117,10 @@ stack directly. `certificates.py` serves both.
   are aggregated over label masks, cached by label bytes.
 
 `hibacaml/control/shells.py`
-: `ShellController` — the MNIST controller's shell edits: inhibition, outside-in
-  pruning, promotion swaps, and audited demotion swaps. Structural and demotion
+: `ShellController` implements MNIST inhibition, outside-in pruning, promotion
+  and audited demotion. In the default slot-swap mode, an exchange moves the
+  two units' incoming weights, biases and log precisions. Recurrent wiring and
+  optimizer moments retain their physical coordinates. Structural and demotion
   projections are separate and un-jitted, and each copies its decision values to
   the host once before the thresholds and ordering are applied. It is constructed with
   the certificate controller because `apply_structural_edits` returns with
@@ -114,30 +129,31 @@ stack directly. `certificates.py` serves both.
   stays a module-level function so the training update can close over plain
   configuration values instead of a controller object.
 
+`hibacaml/control/role_shells.py`
+: The alternate MNIST `RoleShellController` uses logical tier membership for
+  shell decisions and certificate observations. A promotion or demotion exchanges
+  labels. Inhibition and pruning still write the affected parameters in physical
+  coordinates. Kernels remain trainable. Each trainer clone edits its own role state.
+
 `hibacaml/control/ranking.py`
-: Stateless calculations, defined by a property rather than a topic: a function
-  belongs here if it is pure over its arguments and imports no controller,
-  trainer, bank, or reporting module. Posterior ranking and summaries, reserve
-  recruitment diagnosis, the phi neighbourhood, candidate chunking, and support
-  set geometry.
+: Stateless calculations for posterior ranking and summaries, the reserve
+  recruitment trigger, the phi neighbourhood, candidate chunking and support-set
+  geometry.
 
 `hibacaml/control/scoring.py`
 : `SupportScorer` — audit-bundle construction, the boundary objective,
-  batched static support rows, and the old-task audit cache. The trainer is a
-  parameter on every call rather than an attribute, because rollout scoring
-  evaluates candidates on cloned trainers and the clone should be visible at the
-  call site. The audit cache is the class's only state; its key covers trainer
-  identity, bundle identity, parameter revision, and certificate revision.
+  batched static support rows and the old-task audit cache. The caller supplies
+  the trainer or rollout clone to score. For the mixed-old audit, the scorer
+  slices one ordered validation batch per prior task. The worst-old prefix stops
+  at its row or batch limit. The separate saved-support validation pass can
+  refresh certificates. The cache key covers trainer identity, bundle identity,
+  parameter revision and certificate revision.
 
 `hibacaml/control/replay_bank.py`
-: `SelectorBank` — the file-backed row store and its cosine
-  retrieval. A row's context is copied into a private read-only float32 array at
-  every ingress: `np.asarray` does not copy an array that is already float32, a
-  frozen dataclass blocks reassigning the field rather than writing through it,
-  and `add` and `load` therefore copy again even after `make_replay_row`. Row norms are
-  memoized per bank revision, which `add` and `load` bump. The epsilon is added in
-  float32 at its own site: there it vanishes for a unit-magnitude norm, while
-  widening the norm first would keep it and could reorder proportional contexts.
+: `SelectorBank` stores teacher proposals for cosine retrieval. Its context
+  includes task identity and its rows contain the selected support, phi setting
+  and observed scores. The bank owns a read-only float32 copy of each context.
+  `add` and `load` invalidate the cached row norms via the bank revision.
 
 `hibacaml/control/search.py`
 : `ExactSearchService` — the decisions and their consequences: rollout
@@ -153,17 +169,21 @@ stack directly. `certificates.py` serves both.
   labelled inhibition and the pruning trigger. Pure host NumPy.
 
 `hibacaml/control/reuse.py`
-: Restricted column reuse for Split-CIFAR-10: `Condition`, `ColumnAllocator`
-  (unused capacity and committed history), replay validation, the teacher
-  objective, harm check, paired bootstrap and decision rule, write-policy
-  construction for a condition, validation evidence collection, and
-  `BoundarySelector`, which runs the isolated trials and commits the choice.
+: `ColumnAllocator` tracks unused Split-CIFAR-10 capacity and committed supports.
+  `BoundarySelector` chooses a `Condition` and installs its support and write
+  policy. Restricted reuse runs isolated trials after T0 and compares validation
+  objectives, bootstrap bounds and old-task harm. Fixed-fresh and recorded replay
+  choose an allocation directly.
 
 `hibacaml/control/structure.py`
 : Audited shell adaptation for Split-CIFAR-10: the round schedule, sparse
   parameter/moment patches (`Proposal`, `Patch`, `build_patch`, `apply_patch`,
   `verify_patch_scope`), the cumulative `HarmLedger`, and `StructuralController`,
-  which runs relabel, inhibition and pruning rounds from the epoch hook.
+  which schedules promotion/demotion, inhibition and recoverable pruning from
+  the epoch hook. The default role exchange changes labels and write rates. The
+  physical option exchanges eligible nonkernel coordinates and corresponding
+  Adam moments, subject to an all-seen-task audit. Functional proposals use the
+  post-promotion comparator.
 
 ### 1.4 Training
 
@@ -172,9 +192,9 @@ stack directly. `certificates.py` serves both.
   construction, cloning, write-policy installation, support selection, the
   optimizer, complete-update construction, dynamic gradient masking, and the
   per-batch update with its structural edits, certificate refresh, and audits.
-  Three operations form the abstract learner boundary — `build_programs`,
-  `_training_inputs`, and `_gradients` — and everything else is shared by both
-  learners. `HiBaCaMLTrainer` inherits its evaluation and loop methods from
+  The abstract learner methods are `build_programs`, `_training_inputs` and
+  `_gradients`. Production updates use the learner's compiled programs.
+  `HiBaCaMLTrainer` inherits its evaluation and loop methods from
   `TrainerEvaluationMixin` and `TrainerLoopMixin` (below). The mixins define
   methods only and hold no state, so a trainer and each clone are single objects.
   Learners and callers import `HiBaCaMLTrainer`, the optimizer helpers, and the
@@ -189,8 +209,10 @@ stack directly. `certificates.py` serves both.
   transition (optionally a global-norm clip before AdamW), update masking, the
   write-policy update mask and scale, parameter application, and finally the
   restoration of every protected coordinate's original bytes. The write-policy
-  steps run only when a policy is installed. Program dictionaries are built once
-  and shared unchanged with rollout clones.
+  steps run only when a policy is installed. Rollout clones share the compiled
+  programs. `isolated_clone` gives a trial independent loader cursors.
+  `resume_clone` carries the cached graph state of its source into a continuation
+  of the rollout.
 
   `build_evaluation_programs` constructs compiled raw-inference, detailed, and
   score-only programs from each learner's pure numerical functions. Detailed
@@ -212,17 +234,21 @@ stack directly. `certificates.py` serves both.
 : `TrainerEvaluationMixin`: certificate refresh and clamp preparation for one
   or several supports (used by training and evaluation), dispatch to the
   compiled programs, composer diagnostics, controller support scoring, and
-  loader and task evaluation. It prepares target-free clamps and external
-  targets, owns support ordering and the RNG split for each evaluated batch,
-  refreshes certificates on the first requested loader batch, and installs the
-  graph state of raw inference.
+  loader and task evaluation. It prepares target-free evaluation clamps and
+  external targets, orders the supports and advances the trainer RNG per
+  evaluated batch. A loader evaluation refreshes certificates on its first
+  batch only when requested. `run_batch_evaluation_inference` installs the raw
+  inference state in the trainer cache. The Class-IL image predictor calls the
+  compiled inference path with evaluator-owned keys.
 
 `hibacaml/training/trainer_loop.py`
 : `TrainerLoopMixin`: `train_batches` (fixed batches, used by isolated
   trials), `_train_epoch` (epoch aggregation, the `on_epoch_end` hook, then
   validation with the RNG restored), and `train_task` (boundary support,
   epochs, the saved support, the completion evaluation, task summaries, and
-  events).
+  events). Split-MNIST Class-IL supplies a `completion_reporter` for validation.
+  Both CIFAR runners retain test reports and ordered per-example arrays from
+  the default completion pass using `collect_examples=True`.
 
 `hibacaml/training/shared.py`
 : Trainer-independent computation, in three sections following one batch's
@@ -234,9 +260,10 @@ stack directly. `certificates.py` serves both.
   details, and the PC training loss vector. **Evaluation** holds stateless
   scoring, target preparation, ordered multi-support loss reduction, per-class
   metrics, and the single stateful `EvaluationAccumulator`, whose state spans
-  exactly one loader pass. One prepared batch is represented directly as
-  `(logits, per_sample_total, loss_vector, composer)`. `composer_before_parent` preserves the
-  learners' difference in objective summation order.
+  exactly one loader pass. The detailed evaluation tuple holds the final
+  softmax probabilities (named `logits` inside this helper), per-example total
+  losses, a six-component loss vector and composer metrics.
+  `composer_before_parent` preserves each learner's objective summation order.
 
   Training loss reporting materializes the six-element loss vector once before
   converting it to a Python dictionary. Evaluation candidate means, loader
@@ -286,21 +313,21 @@ stack directly. `certificates.py` serves both.
   update applies. Installing any policy also freezes the stem and the composer's
   feature/output maps. Backprop only.
 
-Both learners are siblings under the abstract base rather than one inheriting
-the other. The stage order of an update is fixed in the shared compiled-update
-builder, and rollout trials run the same
-state-producing template, so no trial can substitute a different update
-algorithm.
+Both learners use the shared compiled-update builder. MNIST teacher rollouts
+call `training_update` on a clone to obtain the state needed for shell edits.
+CIFAR support trials call `train_batches` on an isolated clone and use the
+ordinary per-batch lifecycle.
 
 ### 1.5 Runner wiring and reporting
 
 `hibacaml/experiment.py`
 : The shared runner wiring: `build_trainer` (inference, graph,
   parameter initialization, trainer class), `prepare_run_root` (exclusive run
-  directory plus config re-rooting), `log_runtime` (backend, devices, git
-  revision and JAX versions), `architecture_metadata` (layout, tokens and
-  parameter count, for the CIFAR runners) and `require_production_runtime` (GPU with JIT, for the CIFAR
-  runners).
+  directory plus config re-rooting), `log_runtime` (logs the backend and devices,
+  returns backend, Git revision and JAX/jaxlib versions) and
+  `architecture_metadata` (layout, tokens and parameter count for CIFAR).
+  `require_production_runtime` checks for GPU and enabled JIT at the Split-MNIST
+  Class-IL and both CIFAR command-line entry points.
 
 `hibacaml/reporting/`
 : Four modules, one job each. `logger.py` is the progress logger and
@@ -318,13 +345,14 @@ algorithm.
   `integrity.py` holds the run-invariant checks (`require`, `IntegrityError`,
   `require_finite`) and byte-exact digests used for protection and isolation
   checks (`fingerprint`, `column_fingerprints`, `leaf_digests`,
-  `learning_state_signature`, `preserve_reporting_state`).
+  `learning_state_signature`). Its `preserve_reporting_state` context manager
+  restores the trainer RNG and cached graph state after observation.
 
 ### 1.6 Runners
 
 `experiments/split_mnist.py`
 : Split-MNIST: configuration overrides, task construction, training with the
-  MNIST support controller, evaluation aggregation, summaries, and plots.
+  MNIST support controller, image-only Class-IL evaluation, and the optional Task-IL path.
 
 `experiments/mnist.py`
 : Full-MNIST: one ten-class task on a fixed bank of columns, epoch-level
@@ -343,6 +371,27 @@ algorithm.
 ## 2. Data and Control Flow
 
 ### 2.1 Split-MNIST
+
+Class-IL is the default. The runner sets ten-way targets, replaces task queries
+with zeros and seals pair-specific test loaders before registration. The teacher
+selects training supports. The boundary loop lives in `_run_class_il`.
+
+1. Train the task with `train_task` and use supplied-support validation for its completion report.
+2. Save the checkpoint and fit one router entry on the current task's ordered
+   raw fit images, using the support actually frozen by training. Save and
+   reload the cumulative bank against the checkpoint hash and support history.
+3. Evaluate the seen digit pairs from one fixed permutation of official test
+   rows. The router receives only raw images. The classifier receives the original
+   normalized pixels grouped by the chosen support, masked certificates and a zero
+   query. The evaluator restores row order, scores ten-way predictions and checks
+   the training-state fingerprint.
+4. Write per-image predictions and the boundary summaries.
+
+For image-only inference from a trusted saved boundary, use `load_routed_model`
+and `predict_routed`. [Split-MNIST runner](../experiments/split_mnist.py) ·
+[Support router](SUPPORT_ROUTER.md)
+
+Setting `PROTOCOL = "task_il"` selects the two-output sequence below.
 
 ```text
 make_hibacaml_config("default")
@@ -368,17 +417,18 @@ run_experiment(cfg, ...)                      # experiments/split_mnist.py
          evaluate_all_saved_supports(refresh_certificates=False)
          export_task_artifacts(trainer, task_id)
          save_checkpoint(trainer, task_id)
-       build_run_snapshot(trainer), export_run_artifacts(snapshot, final)
-       aggregate accuracy/forgetting/support trajectories
+         if a backprop router is configured: acquire its entry and compare routed and supplied supports on validation
+       build_run_snapshot(trainer)
+       aggregate accuracy/forgetting/support trajectories and export the final snapshot
        write_run_records(...)
   -> plots
 ```
 
-Full-MNIST and Full-CIFAR-10 train one task with a fixed support and all
-controllers off. Full-MNIST then evaluates the test split with `evaluate_task`
-and writes the snapshot, task artifacts and a checkpoint; Full-CIFAR-10 takes
-its test metrics from the completion report and writes its run records and
-plots.
+Full-MNIST and Full-CIFAR-10 train one task with a fixed support. They disable
+support search and shell editing and continue scheduled certificate observations.
+Full-MNIST then evaluates the test split with `evaluate_task` and writes the
+snapshot, task artifacts and a checkpoint. Full-CIFAR-10 takes its test metrics
+from the completion report and writes its run records and plots.
 
 With the predictive-coding learner, certificates also refresh on every training
 batch while the clamps are built.
@@ -388,7 +438,7 @@ batch while the clamps are built.
 ```text
 make_hibacaml_config("cifar")
 override(cfg, **OVERRIDES)
-run_experiment(cfg, support_policy, structure, promotions, replay_supports)   # experiments/split_cifar.py
+run_experiment(cfg, support_policy=..., structure=..., promotions=..., replay_supports=...)
   -> build_split_cifar_tasks(cfg, ...)
   -> prepare_run_root / build_trainer (backprop, kernel-only shared K inputs)
   -> install initial role labels
@@ -397,13 +447,14 @@ run_experiment(cfg, support_policy, structure, promotions, replay_supports)   # 
        before the second task: record protected leaves (stem, composer maps, shared columns)
        condition = selector.select(...)       # isolated trials for restricted reuse
        selector.commit(...)                   # allocation + write policy on the real model
-       train_task(task, on_epoch_end=hook)
+       train_task(task, on_epoch_end=hook, collect_examples=True)
          -> compiled update with support mask and write policy
          -> certificate refresh on schedule
-         -> hook: protection check, scheduled shell-adaptation round, protection check
+         -> hook: check protection, run any scheduled round and recheck, then run any external callback and recheck
          -> per-epoch validation
+         -> at task completion: evaluate all seen test pairs under saved supports
        boundary checks: update/revision counts, saved supports, column isolation, protection
-       evaluate test (completion pass) and validation for every seen task
+       use retained test reports and evaluate validation for every seen task
        write_run_records(...)
   -> check round count and trial budget, rewrite run records with final status
   -> plots
@@ -415,21 +466,21 @@ scalar mask entry to zero or retain token, feature, and logit pathways.
 
 ## 3. Learners
 
-The MNIST runners accept `learning = "pc"` or `"backprop"`; both CIFAR runners
-use backprop only (Split-CIFAR-10's write policies are backprop-only).
+Full-MNIST and both Split-MNIST protocols support predictive coding (`"pc"`)
+and backpropagation (`"backprop"`). Both CIFAR runners use backpropagation.
 
 - `HiBaCaMLPCTrainer` uses FabricPC inference and local predictive-coding weight
   gradients through `compute_local_weight_gradients`, plus the two auxiliary
   factors described in [EXPERIMENTS.md](EXPERIMENTS.md) (training procedure).
+  For routed Class-IL NLL, the PC readout captures the logits consumed by the
+  output head in its final target-free sweep.
 - `HiBaCaMLBackpropTrainer` uses feedforward state initialization and JAX
   autodiff for supervised losses, while preserving support masks, certificate
   refresh, gradient masking, shell edits, boundary search, local swaps, and
   evaluation semantics. Its target-free evaluation path is also feedforward-only
   and never falls through to iterative predictive-coding inference.
 
-The runners default to `"backprop"`. This is a practical deviation from a purely
-predictive-coding training story, but it keeps the HiBaCaML controller and
-architecture unchanged.
+All four runners default to `"backprop"`.
 
 ## 4. Reading Order
 
@@ -444,10 +495,11 @@ order:
    hierarchy heads become a FabricPC graph, with the node definitions in
    `hibacaml/nodes/`.
 4. `hibacaml/control/certificates.py` for internal certificates.
-5. For the MNIST controller: `hibacaml/control/support.py`,
+5. For the MNIST teacher and shell editor: `hibacaml/control/support.py`,
    `hibacaml/control/ranking.py`, `hibacaml/control/scoring.py`,
    `hibacaml/control/replay_bank.py`, `hibacaml/control/search.py`, then
-   `hibacaml/control/shells.py`.
+   `hibacaml/control/shells.py` and `hibacaml/control/role_shells.py`. For
+   image-only support selection at inference, see `hibacaml/control/router.py`.
 6. For the Split-CIFAR-10 controllers: `hibacaml/control/roles.py`,
    `hibacaml/training/write_policy.py`, `hibacaml/control/reuse.py`, then
    `hibacaml/control/structure.py`.
@@ -461,9 +513,5 @@ order:
    `hibacaml/training/backprop.py` for the two learner contracts.
 9. `hibacaml/experiment.py` for the shared runner wiring, and
    `hibacaml/reporting/` for run records and plots.
-10. The runners in `experiments/`. Each contains only its own protocol: task
-    construction, protocol assertions, metric aggregation, and reporting.
-
-The shortest conceptual summary is: the paper proposes two coupled probabilistic
-levels for continual learning, and the code realizes them as a sparse gated
-column graph plus audited support and shell controllers around that graph.
+10. The four runners in `experiments/` for protocol selection, task construction,
+    metric aggregation and reporting.

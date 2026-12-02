@@ -22,6 +22,7 @@ from hibacaml.control.replay_bank import SelectorBank
 from hibacaml.control.search import ExactSearchService
 from hibacaml.control.certificates import CertificateController, shell_slices
 from hibacaml.control.shells import ShellController, precision_weight_gradients
+from hibacaml.control.role_shells import RoleShellController
 from hibacaml.control.support import (
     build_full_support,
     default_nonshared_support,
@@ -241,6 +242,7 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
         self.experiment_metadata = dict(experiment_metadata or {})
         self.rng_key = rng_key if rng_key is not None else jax.random.PRNGKey(cfg.seed)
         self.optimizer = optimizer or default_optimizer(cfg)
+        
         # Rollout clones supply the parent's state; initializing here would allocate a full zeros tree (adamw mu + nu) only to have it overwritten.
         self.opt_state = opt_state if opt_state is not None else self.optimizer.init(params)
         self.persistent_state = persistent_state or initialize_hibacaml_state(params, cfg)
@@ -248,12 +250,14 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
         self.persistent_state.opt_state = self.opt_state
         self.tasks: Dict[int, Task] = {}
         self._task_queries: Dict[int, jnp.ndarray] = {}
+
         # Support-invariant tiled images reused across candidate chunks; a bundle's two eval batches are the whole working set.
         self._tiled_images: Dict[Tuple[int, int], Tuple[jnp.ndarray, jnp.ndarray]] = {}
         self.current_phi = cfg.phi
         self.current_nonshared = default_nonshared_support(cfg)
         self.write_policy: Optional[write_policy.WritePolicy] = None
         self._policy_inputs: Optional[Dict[str, jax.Array]] = None
+
         # Reporting only: per-epoch clipping aggregates and the last task's completion reports.
         self.clipping_epoch_summaries: List[Dict[str, object]] = []
         self._clipping_epoch: Optional[Dict[str, object]] = None
@@ -337,7 +341,12 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
         cloned.write_policy = self.write_policy                        # immutable, with read-only table
         # Own dict, shared immutable arrays: replacing a clone's entry never reaches the parent.
         cloned._policy_inputs = None if self._policy_inputs is None else dict(self._policy_inputs)
+        if isinstance(self.shell_controller, RoleShellController):
+            cloned.enable_shell_relabelling()
         return cloned
+
+    def enable_shell_relabelling(self):
+        self.shell_controller = RoleShellController(self.cfg, self.certificate_controller, self.persistent_state)
 
     def isolated_clone(self) -> "HiBaCaMLTrainer":
         """Clone with its own loader cursors, so trials never advance the parent's passes."""

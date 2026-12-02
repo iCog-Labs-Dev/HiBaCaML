@@ -26,6 +26,7 @@ from hibacaml.control.ranking import (
     reserve_recruitment_diagnostic,
 )
 from hibacaml.control.scoring import SupportScorer
+from hibacaml.control.role_shells import RoleShellController
 from hibacaml.control.support import (
     build_full_support,
     enumerate_nonshared_supports,
@@ -422,42 +423,29 @@ class ExactSearchService:
             task_id=task_id,
         )
 
-        # Score 1-hop neighbours (local stream).
-        local_neighbors = tuple(one_swap_neighbors(self.cfg, original_nonshared))
-        local_scored: List[_ScoredCandidate] = []
-        if local_neighbors:
-            objectives = self._objectives_in_chunks(task_id, local_neighbors, bundle)
-            for neighbor, objective in zip(local_neighbors, objectives):
-                local_scored.append(
-                    self._penalise_total(
-                        base_total=float(objective["total"]),
-                        candidate=neighbor,
-                        original=original_nonshared,
-                        task_id=task_id,
-                    )
+        def best_candidate(candidates):
+            if not candidates:
+                return None
+            objectives = self._objectives_in_chunks(task_id, candidates, bundle)
+            scored = [
+                self._penalise_total(
+                    base_total=float(objective["total"]),
+                    candidate=candidate,
+                    original=original_nonshared,
+                    task_id=task_id,
                 )
-        local_best = min(local_scored, key=lambda c: c.penalised_total) if local_scored else None
+                for candidate, objective in zip(candidates, objectives)
+            ]
+            return min(scored, key=lambda c: c.penalised_total, default=None)
 
-        # Score replay-bank candidates.
+        local_best = best_candidate(one_swap_neighbors(self.cfg, original_nonshared))
         replay_candidates = self._propose_from_bank(
             task_id,
             original_nonshared,
             k=int(cfg.replay_topk),
             full_support=full_support,
         )
-        replay_scored: List[_ScoredCandidate] = []
-        if replay_candidates:
-            objectives = self._objectives_in_chunks(task_id, replay_candidates, bundle)
-            for candidate, objective in zip(replay_candidates, objectives):
-                replay_scored.append(
-                    self._penalise_total(
-                        base_total=float(objective["total"]),
-                        candidate=candidate,
-                        original=original_nonshared,
-                        task_id=task_id,
-                    )
-                )
-        replay_best = min(replay_scored, key=lambda c: c.penalised_total) if replay_scored else None
+        replay_best = best_candidate(replay_candidates)
 
         # Double-baseline acceptance.
         accepted_source = "original"
@@ -569,20 +557,11 @@ class ExactSearchService:
             )
             support_rows = rank_support_rows(self.cfg, [*support_rows, *reserve_rows])
 
-        support_rows.sort(key=lambda row: row.posterior_energy)
-        # Rank once, then take the shortlist off the ranked list: the sliced rows
-        # carry the same 0..N-1 ranks they were previously rebuilt with.
-        shortlist_ranks = {
-            row.nonshared: rank
-            for rank, row in enumerate(
-                support_rows[: self.cfg.exact_search.boundary_shortlist]
-            )
-        }
-        support_rows = [
-            replace(row, shortlist_rank=shortlist_ranks.get(row.nonshared, -1))
-            for row in support_rows
+        shortlisted = [
+            replace(row, shortlist_rank=rank)
+            for rank, row in enumerate(support_rows[: self.cfg.exact_search.boundary_shortlist])
         ]
-        shortlisted = support_rows[: self.cfg.exact_search.boundary_shortlist]
+        support_rows[:len(shortlisted)] = shortlisted
         controller_rows: List[ControllerSearchRow] = []
         best_row = None
         for support_row in shortlisted:
@@ -702,14 +681,21 @@ class ExactSearchService:
         round_index = 1 + len(
             {row.round_index for row in self.trainer.persistent_state.demotion_swap_tables.get(task_id, [])}
         )
+        # A label-only edit can affect this audit through refreshed certificates.
+        # Compare both alternatives after the same observation of the training state.
+        roles = isinstance(self.trainer.shell_controller, RoleShellController)
+        baseline = self.trainer
+        if roles:
+            baseline = self.trainer.clone()
+            baseline.certificate_controller.refresh_certificates(baseline.params, final_state, baseline.persistent_state)
         baseline_objective = self.scorer.objective(
-            self.trainer,
+            baseline,
             task_id,
             current_support,
             bundle,
             refresh_certificates=False,
         )
-        baseline_semantic = self._audited_semantic_penalty(self.trainer, current_support)
+        baseline_semantic = self._audited_semantic_penalty(baseline, current_support)
         baseline_total = float(baseline_objective["total"] + baseline_semantic)
         rows: List[DemotionSwapAuditRow] = []
         best_row = None
@@ -726,13 +712,16 @@ class ExactSearchService:
                     outer_index=int(candidate["outer_index"]),
                 )
                 clone.persistent_state.params = clone.params
-                clone._bump_params_revision()
+                if roles:
+                    clone.certificate_controller.refresh_certificates(clone.params, final_state, clone.persistent_state)
+                else:
+                    clone._bump_params_revision()
                 candidate_objective = self.scorer.objective(
                     clone,
                     task_id,
                     current_support,
                     bundle,
-                    refresh_certificates=True,
+                    refresh_certificates=not roles,
                     cache_audit=False,
                 )
                 candidate_semantic = self._audited_semantic_penalty(clone, current_support)
@@ -767,7 +756,12 @@ class ExactSearchService:
                 outer_index=best_row.outer_index,
             )
             self.trainer.persistent_state.params = self.trainer.params
-            self.trainer._bump_params_revision()
+            if roles:
+                self.trainer.certificate_controller.refresh_certificates(
+                    self.trainer.params, final_state, self.trainer.persistent_state,
+                )
+            else:
+                self.trainer._bump_params_revision()
             rows = [
                 replace(
                     row,

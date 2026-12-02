@@ -70,14 +70,7 @@ def create_hibacaml_structure(
         raise ValueError(f"shared_k_connectivity must be one of {SHARED_K_CONNECTIVITY}")
     nodes = []
     edges = []
-    column_metadata: List[Dict[str, str]] = []
-    cert_input_names: Dict[int, str] = {}
-    feature_gate_names: Dict[int, str] = {}
-    logit_gate_names: Dict[int, str] = {}
-    b_micro_names: Dict[int, str] = {}
-    k_micro_names: Dict[int, str] = {}
-    k_micro_depth_names: Dict[int, tuple[str, ...]] = {}
-    l_micro_names: Dict[int, str] = {}
+    column_metadata = []
 
     image_input = IdentityNode(shape=cfg.input_shape, name="image_input")
     support_mask = IdentityNode(shape=(cfg.support_vector_dim,), name="support_mask")
@@ -196,13 +189,6 @@ def create_hibacaml_structure(
                 edges.append(Edge(source=kernel_node, target=l_micro.slot("skip")))
                 edges.append(Edge(source=kernel_node, target=feature_pool.slot("in")))
                 previous_kernel_source = kernel_node
-            feature_gate_names[column_index] = feature_gate.name
-            logit_gate_names[column_index] = logit_gate.name
-            cert_input_names[column_index] = cert_input.name
-            b_micro_names[column_index] = b_micro.name
-            k_micro_names[column_index] = kernel_nodes[-1].name
-            k_micro_depth_names[column_index] = tuple(node.name for node in kernel_nodes)
-            l_micro_names[column_index] = l_micro.name
             column_metadata.append(
                 {
                     "cert_input": cert_input.name,
@@ -218,12 +204,13 @@ def create_hibacaml_structure(
                 }
             )
 
-    for target_index in range(cfg.column_pool.total_columns):
-        l_node = next(node for node in nodes if node.name == l_micro_names[target_index])
-        for source_index in range(cfg.column_pool.total_columns):
+    nodes_by_name = {node.name: node for node in nodes}
+    for target_index, target in enumerate(column_metadata):
+        l_node = nodes_by_name[target["l_micro"]]
+        for source_index, source in enumerate(column_metadata):
             if source_index == target_index:
                 continue
-            k_node = next(node for node in nodes if node.name == k_micro_names[source_index])
+            k_node = nodes_by_name[source["k_micro"]]
             edges.append(Edge(source=k_node, target=l_node.slot("in")))
 
     pooled_logits = IdentityNode(
@@ -274,13 +261,10 @@ def create_hibacaml_structure(
     )
     nodes.extend([pooled_logits, active_feature_summary, column_composer, final_output, hier_mid, hier_global])
 
-    for column_index in range(cfg.column_pool.total_columns):
-        feature_gate_name = feature_gate_names[column_index]
-        logit_gate_name = logit_gate_names[column_index]
-        cert_input_name = cert_input_names[column_index]
-        feature_gate_node = next(node for node in nodes if node.name == feature_gate_name)
-        logit_gate_node = next(node for node in nodes if node.name == logit_gate_name)
-        cert_input_node = next(node for node in nodes if node.name == cert_input_name)
+    for column in column_metadata:
+        feature_gate_node = nodes_by_name[column["feature_gate"]]
+        logit_gate_node = nodes_by_name[column["logit_gate"]]
+        cert_input_node = nodes_by_name[column["cert_input"]]
         edges.append(Edge(source=logit_gate_node, target=pooled_logits.slot("in")))
         edges.append(Edge(source=feature_gate_node, target=active_feature_summary.slot("in")))
         edges.append(Edge(source=feature_gate_node, target=column_composer.slot("feature")))
@@ -309,6 +293,9 @@ def create_hibacaml_structure(
         graph_state_initializer=graph_state_initializer,
     )
 
+    def column_names(key):
+        return {i: column[key] for i, column in enumerate(column_metadata)}
+
     hibacaml_meta = {
         "cfg": cfg,
         "shared_k_connectivity": shared_k_connectivity,
@@ -321,13 +308,13 @@ def create_hibacaml_structure(
         "composer_node": column_composer.name,
         "final_output_node": final_output.name,
         "column_nodes": tuple(column_metadata),
-        "b_micro_names": b_micro_names,
-        "k_micro_names": k_micro_names,
-        "k_micro_depth_names": k_micro_depth_names,
-        "l_micro_names": l_micro_names,
-        "cert_input_names": cert_input_names,
-        "feature_gate_names": feature_gate_names,
-        "logit_gate_names": logit_gate_names,
+        "b_micro_names": column_names("b_micro"),
+        "k_micro_names": column_names("k_micro"),
+        "k_micro_depth_names": column_names("k_micro_depth"),
+        "l_micro_names": column_names("l_micro"),
+        "cert_input_names": column_names("cert_input"),
+        "feature_gate_names": column_names("feature_gate"),
+        "logit_gate_names": column_names("logit_gate"),
     }
     return structure._replace(
         config={

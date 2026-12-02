@@ -196,6 +196,13 @@ class Router:
     def supports(self):
         return tuple(self._entries)
 
+    def entry_digest(self, supports=None):
+        """Fingerprint the acquired centers and records for a prefix, excluding derived geometry."""
+        return fingerprint(self._entries if supports is None else {s: self._entries[s] for s in supports})
+
+    def fit_record(self, support):
+        return deepcopy(self._entries[support][1])
+
     def _features(self, inputs):
         features = np.asarray(self.profile.encode(inputs))
         if (features.shape != (len(inputs), self.profile.feature_dim)

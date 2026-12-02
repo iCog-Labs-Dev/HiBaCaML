@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Dict, Tuple
 
-import jax
 import jax.numpy as jnp
 
 from fabricpc.core.activations import IdentityActivation
@@ -15,6 +14,7 @@ from fabricpc.nodes.base import NodeBase, SlotSpec
 from hibacaml.nodes.common import (
     apply_activation,
     finalize_state,
+    initialize_empty_params,
     slot_inputs,
     sum_inputs,
 )
@@ -51,15 +51,7 @@ class PatchTokenizerNode(NodeBase):
     def get_slots() -> Dict[str, SlotSpec]:
         return {"in": SlotSpec(name="in", is_multi_input=False)}
 
-    @staticmethod
-    def initialize_params(
-        key: jax.Array,
-        node_shape: Tuple[int, ...],
-        input_shapes: Dict[str, Tuple[int, ...]],
-        weight_init=None,
-        config: Optional[Dict[str, Any]] = None,
-    ) -> NodeParams:
-        return NodeParams(weights={}, biases={})
+    initialize_params = staticmethod(initialize_empty_params)
 
     @staticmethod
     def forward(
@@ -126,15 +118,7 @@ class ElementwiseGateNode(NodeBase):
             "gate": SlotSpec(name="gate", is_multi_input=False, is_variance_scalable=False),
         }
 
-    @staticmethod
-    def initialize_params(
-        key: jax.Array,
-        node_shape: Tuple[int, ...],
-        input_shapes: Dict[str, Tuple[int, ...]],
-        weight_init=None,
-        config: Optional[Dict[str, Any]] = None,
-    ) -> NodeParams:
-        return NodeParams(weights={}, biases={})
+    initialize_params = staticmethod(initialize_empty_params)
 
     @staticmethod
     def forward(

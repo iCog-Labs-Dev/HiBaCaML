@@ -1,7 +1,4 @@
-"""Fixed-batch, epoch and task loop of the HiBaCaML trainer.
-
-`TrainerLoopMixin` defines methods only; they run on a `HiBaCaMLTrainer`.
-"""
+"""Fixed-batch, epoch and task loop of the HiBaCaML trainer."""
 
 from __future__ import annotations
 
@@ -16,6 +13,7 @@ from hibacaml.reporting import append_event, write_run_state
 from hibacaml.reporting.export import write_json
 from hibacaml.reporting.integrity import require
 from hibacaml.reporting.logger import log_progress
+from hibacaml.training.shared import LOSS_NAMES
 from hibacaml.types import Task, TaskSummary
 
 if TYPE_CHECKING:
@@ -34,11 +32,8 @@ class TrainerLoopMixin:
         epoch_index: int = 0,
         check_finite: bool = False,
     ) -> Tuple[int, ...]:
-        """Train fixed batches through the ordinary per-batch lifecycle; no loaders or validation.
+        """Train fixed batches through the ordinary per-batch lifecycle; no loaders or validation."""
 
-        `check_finite` rejects a nonfinite loss component right after its update
-        (the losses are already host floats, so the check adds no transfer).
-        """
         count = len(batches)
         for batch_index, batch in enumerate(batches):
             nonshared, losses, _ = self._train_batch(
@@ -70,17 +65,9 @@ class TrainerLoopMixin:
         epoch_started = time.perf_counter()
         epoch_start_step = self.persistent_state.global_step
         epoch_examples = 0
-        final_losses = {
-            "task": 0.0,
-            "hier_mid": 0.0,
-            "hier_global": 0.0,
-            "parent_child": 0.0,
-            "composer": 0.0,
-            "total": 0.0,
-        }
-        epoch_loss_sums = {name: 0.0 for name in final_losses}
+        epoch_loss_sums = dict.fromkeys(LOSS_NAMES, 0.0)
         for batch_index, batch in enumerate(task.train_loader):
-            nonshared, final_losses, batch_size = self._train_batch(
+            nonshared, losses, batch_size = self._train_batch(
                 task,
                 batch,
                 nonshared,
@@ -90,7 +77,7 @@ class TrainerLoopMixin:
                 batch_log_every=batch_log_every,
             )
             epoch_examples += batch_size
-            for name, value in final_losses.items():
+            for name, value in losses.items():
                 epoch_loss_sums[name] += float(value) * batch_size
 
         training_seconds = time.perf_counter() - epoch_started
@@ -164,7 +151,7 @@ class TrainerLoopMixin:
             if self.run_root is not None:
                 append_event(self.run_root, "epoch_validation", **epoch_record)
 
-        return nonshared, final_losses
+        return nonshared
 
     def train_task(
         self,
@@ -173,7 +160,14 @@ class TrainerLoopMixin:
         evaluate_train_each_epoch: bool = False,
         on_epoch_end: Optional[Callable[["HiBaCaMLTrainer", Task, int], None]] = None,
         collect_examples: bool = False,
+        completion_reporter: Optional[Callable[["HiBaCaMLTrainer", Task], Dict[str, object]]] = None,
     ) -> TaskSummary:
+        """Train one task. A `completion_reporter(trainer, task)` replaces the completion
+        evaluation pass and returns the summary metrics `accuracy`, `mean_loss`,
+        `best_old_accuracy` and `support_entropy`."""
+
+        if completion_reporter is not None and collect_examples:
+            raise ValueError("collect_examples applies only to the built-in completion pass")
         if task.task_id not in self.persistent_state.current_support:
             if self.cfg.exact_search.enable_exact_search:
                 support, phi = self.exact_search.boundary_search(task.task_id)
@@ -192,14 +186,6 @@ class TrainerLoopMixin:
                 )
 
         nonshared = self.persistent_state.current_support[task.task_id]
-        final_losses = {
-            "task": 0.0,
-            "hier_mid": 0.0,
-            "hier_global": 0.0,
-            "parent_child": 0.0,
-            "composer": 0.0,
-            "total": 0.0,
-        }
         train_batches = len(task.train_loader)
         batch_log_every = max(1, train_batches // 4) if train_batches else 1
         log_progress(
@@ -227,7 +213,7 @@ class TrainerLoopMixin:
             )
 
         for epoch_index in range(self.cfg.epochs_per_task):
-            nonshared, final_losses = self._train_epoch(
+            nonshared = self._train_epoch(
                 task,
                 nonshared,
                 epoch_index=epoch_index,
@@ -252,8 +238,11 @@ class TrainerLoopMixin:
         # advances the RNG (one split per batch); with `collect_examples` runners keep
         # its reports and example arrays instead of evaluating again.
         reports: Dict[int, Dict[str, object]] = {}
-        extra = {"collect_examples": True, "reports": reports} if collect_examples else {}
-        metrics = self.evaluate_task(task.task_id, refresh_certificates=False, **extra)
+        if completion_reporter is None:
+            extra = {"collect_examples": True, "reports": reports} if collect_examples else {}
+            metrics = self.evaluate_task(task.task_id, refresh_certificates=False, **extra)
+        else:
+            metrics = completion_reporter(self, task)
         self.completion_reports = reports
         summary = TaskSummary(
             task_id=task.task_id,

@@ -26,22 +26,22 @@ The codebase implements this as a FabricPC/JAX graph with:
 - shell-bank column internals with kernel, tier1, tier2, and tier3 channels;
 - a certificate and shell-controller subsystem that summarizes and edits column
   internals;
-- for Split-MNIST, an exact teacher-first controller that searches support candidates,
-  runs rollout audits over phi controller settings, and performs one-swap
-  maintenance;
+- for Split-MNIST, a training teacher that searches support candidates, scores
+  short rollouts over shell-controller settings (`phi`), and performs one-swap
+  maintenance. At inference the default Class-IL runner routes each image to a
+  saved support and predicts a digit with a single ten-way head.
 - for CIFAR-10, a convolutional stem in front of the columns; Split-CIFAR-10 adds
   two audited controllers: restricted column reuse at task boundaries and shell adaptation
   during training (section 3);
 - four experiment runners: Split-MNIST, Full-MNIST, Full-CIFAR-10 and
   Split-CIFAR-10.
 
-The implementation is a faithful structural instantiation of the paper's
-HiBaCaML tuple, but it also contains pragmatic additions and simplifications:
-the support search enumerates adaptive-only candidates first, reserves
-enter through a separate recruitment path, the "Bayesian" internal state is
-represented by precision-like parameters and certificates rather than full
-posterior inference, and the runners train with backpropagation (the MNIST runners can switch to
-predictive coding) while preserving the same controller and column semantics.
+Split-MNIST first enumerates adaptive-only supports and can admit additional
+candidates through reserve recruitment. Precision-like parameters and
+certificates summarize internal state. All four runners default to
+backpropagation. Both MNIST runners also support predictive coding.
+The training teacher and image-only inference router have
+separate banks and decision rules. [Support router guide](SUPPORT_ROUTER.md)
 
 
 ## 2. Paper Concepts to Implementation
@@ -51,9 +51,10 @@ predictive coding) while preserving the same controller and column semantics.
 **Paper purpose.** The paper defines HiBaCaML as a family of structurally
 restricted component learners `N`, a combiner `C`, internal probabilistic states
 `delta`, a top-level controller `pi`, and local counterfactual teachers `T`.
-The theoretical point is to make the causal-continual-learning assumptions
-constructive: sparse task supports reduce gradient leakage and cross-coupling,
-while internal certificates let the controller reuse modules more intelligently.
+Sparse supports and certificates implement two of the paper's proposed mechanisms.
+Several components, including the composer and shared columns, still receive writes
+from multiple tasks. The implementation alone does not establish the paper's
+cross-coupling bounds or a retention benefit from certificates.
 
 **Implementation location.**
 
@@ -65,6 +66,7 @@ while internal certificates let the controller reuse modules more intelligently.
 - `hibacaml/control/search.py:ExactSearchService`
 - `hibacaml/control/certificates.py:CertificateController`
 - `hibacaml/control/shells.py:ShellController`
+- `hibacaml/control/router.py:Router`
 
 **Implementation details.**
 
@@ -78,7 +80,7 @@ while internal certificates let the controller reuse modules more intelligently.
 - `delta`: persistent internal state is represented by `ShellStats`,
   `ColumnCertificate`, precision-like shell biases, support snapshots, and
   controller audit tables in `PersistentHiBaCaMLState`.
-- `pi`: `ExactSearchService` implements teacher-first support control. It
+- During Split-MNIST training, `ExactSearchService` implements teacher-first support control (`pi`). It
   performs boundary search, support posterior ranking, phi rollout search,
   replay-bank reselection, and local one-swap maintenance.
 - `T`: local teachers are implemented as support one-swap audits and demotion
@@ -90,9 +92,16 @@ In the Split-CIFAR-10 runner, `pi` and `T` are instead realized by
 `hibacaml/control/structure.py:StructuralController` (audited shell adaptation);
 see section 3.
 
-**Alignment status.** Faithful at the architectural level. The code realizes the
-paper's tuple explicitly, but the controller is exact/audited rather
-than a learned probabilistic selector.
+**Inference support.** The Split-MNIST Class-IL runner fits one entry in a
+separate prototype bank after the teacher freezes each task's support. At
+the default settings it fits 20 Euclidean k-means centroids on deskewed fit
+images and scores new images using bounded extended tangent distance. A
+shift/rotation tangent profile on ordinary normalized pixels is also available.
+The classifier
+receives the original normalized image, the selected support plus shared columns,
+masked certificates and a zero composer query. The predicted digit is the
+argmax across all ten outputs. Split-CIFAR-10 evaluates each task under its
+saved support.
 
 ### 2.2 Structurally Restricted Component Learners / Columns
 
@@ -123,10 +132,10 @@ The graph builder loops over `range(total_columns)` and creates a namespace
 the graph; they are made always-active by support construction:
 
 ```text
-nonshared support -> build_full_support(cfg, nonshared)
-                  -> shared_indices + nonshared
-                  -> support_mask_from_nonshared(...)
-                  -> ElementwiseGateNode gates per column
+support_mask_from_nonshared(cfg, nonshared)
+  -> build_full_support(cfg, nonshared)     # sorted shared and nonshared indices
+  -> _support_mask(pool, full_support)      # cached vector with ones at those indices
+  -> ElementwiseGateNode gates per column
 ```
 
 **Alignment status.** Mostly exact. The 20-column partition and 5-active-column
@@ -140,7 +149,7 @@ trigger recruitment.
 
 The CIFAR configuration (`make_hibacaml_config("cifar")`) uses 40 columns. Each
 CIFAR runner sets its own partition: Full-CIFAR-10 uses 4 shared + 5 adaptive
-columns, all active; Split-CIFAR-10 uses 3 shared + 31 adaptive + 6 reserve with
+columns active and 31 inactive reserve columns. Split-CIFAR-10 uses 3 shared + 31 adaptive + 6 reserve with
 4 nonshared columns active per task.
 
 ### 2.3 Micro-Columns and Shell Semantics
@@ -169,6 +178,11 @@ The code maps the paper's `B/K/L` roles to three node families:
   column's `b_micro` and `k_micro` nodes, and lateral inputs from the last
   `k_micro` depth node of the other columns.
 
+In feedforward backprop evaluation, a column outside the supplied support
+receives zero input tokens. Its last K node can still send an image-independent
+offset through these lateral edges. A parameter change in that column can
+therefore alter another task’s output even when the two supports are disjoint.
+
 Each shell-bank node stores separate weights/biases for `kernel`, `tier1`,
 `tier2`, and `tier3`. The dimensions come from:
 
@@ -188,10 +202,12 @@ nodes can optionally read only the kernel coordinates of their inputs
 start equal to the physical layout; kernel units always keep label 0 and each node
 keeps its physical tier sizes. Labels decide per-unit write rates and certificate
 tier statistics, and relabelling two units never moves a parameter or optimizer
-moment. Shell adaptation (section 3) promotes and demotes units by exchanging
-labels.
+moment. The default shell editor exchanges labels. The selectable physical
+editor exchanges nonkernel slots and their moments under a validation harm
+audit (section 3).
 
-`ShellController.apply_structural_edits` implements the radial mechanics:
+During Split-MNIST training, `ShellController.apply_structural_edits` performs
+the following operations.
 
 - same-tier inhibition by reducing `log_precision_*` values for redundant
   units;
@@ -212,22 +228,24 @@ values exactly.
 configuration). The CIFAR runners turn it off; Split-CIFAR-10 uses the audited shell
 adaptation of section 3 instead.
 
-**Alignment status.** Substantially faithful with implementation-specific node
-names. The radial shell semantics are implemented, including pruning,
-inhibition, promotion-like swaps, and audited demotion. The hard kernel is
-non-prunable and non-inhibited: pruning touches only tier2/tier3 and inhibition
-only tiers 1-3. It stays swappable through two paths, the audited
-`kernel <-> tier1` demotion swap and the per-step `tier1 -> kernel` promotion
-inside `apply_structural_edits`, which is not audited. Kernel units also take
-part in precision-weighted gradient scaling.
+**Split-MNIST shell modes.** In the default `slot_swap` mode a swap exchanges
+incoming weight columns, biases and log precisions. Recurrent weights and Adam
+moments keep their physical coordinates. In `role_relabel` mode a swap changes
+tier membership, which guides subsequent shell decisions and certificate
+aggregation. Inhibition and pruning still write real parameters. In both modes
+MNIST kernels remain trainable and can exchange roles with tier 1, through a
+per-update promotion or an audited demotion. Pruning targets tiers 2 and 3.
+Inhibition targets tiers 1–3.
 
 ### 2.4 Internal Probabilistic State and Certificates
 
 **Paper purpose.** The paper argues that internal state should flow upward into
 selection. Certificates summarize reusable shared mass, specificity load,
 demotion pressure, saturation, and similarity signatures. The theorem on
-certificates states that informative internal certificates improve reuse-utility
-estimation compared with external fit scores alone.
+certificates concerns Bayes-optimal estimation of reuse utility under squared
+loss. The implementation uses a fixed formula to score candidates, so its
+behavior does not test that estimator or establish the value of the certificate
+signal.
 
 **Implementation location.**
 
@@ -258,8 +276,9 @@ Python with float64 arithmetic. Certificate fields include:
 - `similarity_signature`, computed as cosine similarity between certificate
   vectors.
 
-Similarity uses a vectorized float32 host calculation and is export-only; no
-controller decision consumes it. Similarity uses all 14 certificate fields,
+Similarity uses a vectorized float32 host calculation and is retained in
+serialized state, fingerprints and exports. The teacher and composer use
+other fields for their decisions. Similarity uses 14 scalar components,
 while the composer gathers a 10-field subset. That composer stack
 is cached by persistent-state identity and `certificates_revision`; refreshing
 certificates increments the revision once and invalidates the stack, while a
@@ -272,9 +291,11 @@ them after every update's structural edits and in its controller audits, and the
 predictive-coding learner refreshes them on every training batch while building
 its clamps. Reporting evaluations never refresh certificates.
 
-When role labels are installed (Split-CIFAR-10), tier statistics are aggregated over the
-units carrying each label rather than over physical slices. A relabel therefore
-changes the certificates at the next scheduled refresh, not immediately.
+With role labels installed, tier statistics aggregate the units carrying each
+label. Split-CIFAR-10 holds certificates fixed while validating a relabel and
+observes the new memberships at the next refresh. Split-MNIST's logical shell
+editor refreshes certificates after applying per-update edits and after an
+accepted role demotion.
 
 The static support scoring path also uses `_certificate_reuse_score`, which
 rewards `q_mean` and
@@ -318,12 +339,11 @@ train_task(task)
         -> rollout train batches           (fit split)
         -> worst-old eval batch            (validation split)
         -> mixed-old fragments             (validation split)
-     -> enumerate_nonshared_supports(cfg)
+     -> enumerate_nonshared_supports(cfg) and phi_candidates()
      -> SupportScorer.static_rows(...)
      -> support posterior ranking
      -> optional reserve recruitment
      -> shortlist top support candidates
-     -> phi_candidates()
      -> rollout_rows(...) per shortlist entry, one trajectory per phi class
      -> replay-bank reselection
      -> set_boundary_choice(...)
@@ -340,6 +360,17 @@ current_first_loss
 + switch_penalty
 ```
 
+The teacher chooses the worst old task by validation accuracy, then scores its
+validation prefix and a mixed prefix from the old tasks under their own saved
+supports. It reuses each old task's first ordered validation batch to assemble
+the mixed fragments. The MNIST teacher uses the composite evaluation loss.
+The CIFAR reuse teacher in section 3 uses final-output class cross-entropy.
+On a fixed parent model these old-task terms are common
+to every static support candidate. Training a rollout clone can change the old
+losses, so old-task retention can distinguish candidates at that stage. Final
+boundary reselection evaluates the original rollout winner, its neighbors and
+bank proposals on the parent again.
+
 `rollout_rows` scores every phi candidate at one support. A trajectory clones
 the trainer, trains over the rollout batches, applies the same gradient masking
 and shell edits as training, and re-evaluates the boundary objective. The phi
@@ -354,8 +385,9 @@ rollout runs. Candidates sharing `rollout_trajectory_key` therefore drive one
 trajectory, and `_controller_row` rebuilds each logical row from it with that
 row's own penalty. Separately, `training_update` takes no phi at all, so a
 support's first update runs once on a prefix clone and every trajectory resumes
-from it. At the default settings this turns 72 logical rows into 56
-trajectories and 288 update invocations into 176, leaving all 72 rows, their
+from it. With eight shortlisted supports, nine distinct phi settings and four
+rollout batches, this turns 72 logical rows into 56 trajectories and 288
+update invocations into 176, leaving all 72 rows, their
 encounter order, and strict-`<` winner selection unchanged. `boundary_search`
 records both the logical and the physical counts in `timing_summaries`.
 
@@ -395,9 +427,8 @@ can propose similar support candidates using a file-backed `SelectorBank`.
 
 ### 2.6 Local One-Swap Monotonicity
 
-**Paper purpose.** The paper prove a deliberately local theorem: if an exact
-one-swap teacher evaluates all neighbors and applies only an improving swap,
-the audited local objective cannot worsen.
+**Paper purpose.** An exact one-swap teacher that evaluates all neighbors and
+applies only an improving swap cannot worsen the audited local objective.
 
 **Implementation location.**
 
@@ -407,20 +438,19 @@ the audited local objective cannot worsen.
 
 **Implementation details.**
 
-`one_swap_neighbors` enumerates supports produced by replacing one currently
-active nonshared adaptive column with one inactive adaptive column. For the
-default configuration this is `3 * (15 - 3) = 36` neighbors, not the 45
-neighbors implied by a 15-candidate inactive set in the paper text.
+`one_swap_neighbors` replaces one member of the current nonshared support with
+an inactive adaptive column. An all-adaptive support of three has
+`3 * (15 - 3) = 36` neighbors. After one reserve has joined the support, there
+are 13 unused adaptive columns and 39 neighbors.
 
 `local_one_swap` scores the current support, all local neighbors, and filtered
 replay-bank candidates under the penalized objective. It accepts the best
 candidate only if the penalized gain exceeds `local_swap_margin`. It records all
 audited rows in `local_swap_tables`.
 
-**Alignment status.** The monotone-teacher idea is implemented: swaps require a
-strict positive margin. The exact neighborhood differs from the paper's simple
-count because the implementation's ordinary pool excludes reserves and because
-inactive count is computed from the adaptive pool.
+**Alignment status.** With the default positive margin an accepted swap improves
+the penalized objective on its audit bundle. This local comparison supplies no
+guarantee about retention after subsequent training.
 
 ### 2.7 Bayesian Resistance / Precision-Weighted Updates
 
@@ -447,10 +477,11 @@ derived from the current precision:
 factor = max(floor, 1 / (1 + strength * sigmoid(log_precision)))
 ```
 
-This reduces updates to higher-precision shell weights and biases when
-`enable_precision_update_resistance` is true (the Split-MNIST configuration; the
-CIFAR runners turn it off, and Split-CIFAR-10 protects shared structure with exact
-write policies instead, section 3).
+When `enable_precision_update_resistance` is true, higher precision attenuates
+the shell gradient entering AdamW. Adam's moments and weight decay also
+determine the final displacement, which need not scale by this factor.
+Split-MNIST enables this setting. Full-MNIST and both CIFAR runners disable
+it. Split-CIFAR-10 applies the separate write policy in section 3.
 
 **Alignment status.** Partially implemented. The code has a precision-resistance
 mechanism consistent with the theorem's intent, but it is not full Bayesian
@@ -485,13 +516,12 @@ not losses from previous tasks. Previous-task quantities such as
 `old_worst_loss` and `old_mix_loss` belong to support search and
 continual-learning evaluation instead.
 
-The **global target** is the same task-local class target used by the main
-classifier. With the default task-local binary heads, a Split-MNIST task such as
-`(2, 3)` maps digit `2` to `[1, 0]` and digit `3` to `[0, 1]`. The
-`hier_global` head reads `active_feature_summary` directly and predicts this
-target. Here, "global" means global with respect to the aggregate active-column
-representation; it does not mean a ten-digit target or a target spanning
-previous tasks.
+The **global hierarchy target** uses the same class coordinates as the main
+classifier. In default Split-MNIST Class-IL those coordinates are the ten
+digits from T0 onward. In Task-IL the pair `(2, 3)` maps digit `2` to
+`[1, 0]` and digit `3` to `[0, 1]`. The `hier_global` head predicts that
+target from `active_feature_summary`. In either protocol the final class
+prediction comes from the pooled column logits plus composer correction.
 
 The **mid-level targets** are quadrant-aware soft class targets. With the
 default `mid_targets = 4`, `_hierarchy_targets` splits each normalized image
@@ -560,30 +590,25 @@ them to the settling latent gradients, and the PC update adds their local
 parameter gradients for the nodes producing their operands (EXPERIMENTS.md,
 section 2.2).
 
-The graph adds:
-
-- `active_feature_summary` as the mean active column feature summary;
-- `hier_mid`, a weighted softmax head over midpoint/quadrant targets;
-- `hier_global`, a weighted softmax head over the global target;
-- a parent-child penalty that encourages the mean midpoint prediction to match
-  the global prediction.
+In the graph, `active_feature_summary` averages the active column features and
+feeds both softmax heads, `hier_mid` and `hier_global`. The learner computes
+the parent-child penalty from those two head predictions.
 
 `ColumnComposerNode` stacks per-column gated features and certificate vectors,
 builds a certificate-derived prior, applies query-conditioned residual attention
 over active columns, and produces a correction vector. Its gate keeps at most
 `composer.topk` active columns (default 3): it keeps exactly the indices returned
 by `jax.lax.top_k`, so tied scores can never enlarge the selected set. `ScaledAddNode` combines
-the pooled column logits with this correction.
+the pooled column logits with `composer.scale * correction` (default scale
+0.42) before softmax.
 
 The composer has two entry points over a shared core. The node's `forward` calls
 `composer_correction`, which stops at the correction vector, because that is all
 the graph needs. `composer_details` continues on to the gate
 auxiliary penalty (`aux_penalty`, part of the objective) and the reported
 diagnostics (`gate_entropy`, `prior_kl`, `gate_dev`, `top1_mass`,
-`effective_k`); it is called separately from the settled state by
-`composer_details_from_runtime`. Keep new diagnostics out of the forward path:
-anything added there is computed on every graph execution, including compiled
-backprop updates, whether or not it is read.
+`effective_k`). For scoring, `composer_details_from_runtime` reads the feedforward
+state under backprop and the settled state under predictive coding.
 
 **Alignment status.** Faithful in purpose. The implementation's composer works
 over per-column feature vectors and certificates rather than an explicitly
@@ -593,9 +618,9 @@ inside the column graph before feature pooling.
 
 ## 3. Split-CIFAR-10 Mechanisms
 
-CIFAR-10 images need more than raw patches, and the MNIST controller's exhaustive
-search does not scale to a 40-column pool. The CIFAR path therefore adds four
-pieces around the same column graph. The controllers are specified in full in
+The CIFAR runners add a learned visual stem. Split-CIFAR-10 uses a restricted
+support search and scheduled shell audits over its 40-column pool. The
+controllers are specified in full in
 [COLUMN_REUSE_AND_SHELL_ADAPTATION.md](COLUMN_REUSE_AND_SHELL_ADAPTATION.md).
 
 **Convolutional stem.** Five 3x3 convolutions (channels 32, 64, 64, 128, 128;
@@ -615,23 +640,35 @@ Full-CIFAR-10 installs no policy; its active columns train throughout. The polic
 clipping, masks and scales the AdamW updates, then restores the exact original
 bytes of every protected coordinate.
 
-**Restricted column reuse.** At each later task boundary, the runner compares
-"fresh" (four unused columns) against variants that replace one fresh column by a
-column learned on an earlier task. Each variant trains briefly on an isolated copy
-of the model; it is adopted only when a validation objective that weighs the new
-task and the worst and mean old task improves under a simultaneous bootstrap lower
-bound, and no old task loses more than 1% of its validation predictions relative
-to the fresh condition. Only the
-chosen support and write policy reach the real model.
+**Restricted column reuse.** T0 takes four fresh columns. At later boundaries
+the default teacher compares four fresh columns with variants that replace the
+highest-index fresh column with one previously learned column. A diagnostic
+null trial substitutes a reserve column. Each trial starts from the same main
+model state and trains on the same single pass of current-task fit batches.
+Learned-column variants qualify through a positive validation objective gain
+over fresh, a positive simultaneous bootstrap lower bound and a net loss of
+at most one percentage point of correct predictions on each old validation task.
+The teacher installs the winning support and write policy on the parent, which
+continues training from its own optimizer state. The `fixed_fresh` and `replay`
+controls choose their permitted supports directly and perform zero trial updates.
 
-**Audited shell adaptation.** At scheduled epochs during each later task, the
-controller compares the current model against three kinds of edit: promotion of
-frequently used outer-shell units inward by relabelling (which leaves the function
-unchanged), same-tier inhibition of redundant shell gates, and recoverable pruning
-of weak units in the task's fresh columns. Every parameter edit is evaluated on an
-isolated copy against all seen validation tasks and installed only when it passes
-the same objective and bootstrap test plus per-edit and cumulative old-task harm
-caps.
+**Audited shell adaptation.** At scheduled epochs the controller gathers usage
+evidence across contexts. An eligible promotion pairs an outer-shell unit
+with an inner-shell unit. The default `role_relabel` exchanges their labels,
+updates per-unit write rates, and verifies identical predictions and per-example
+cross-entropies at fixed certificates. In `slot_swap` mode, isolated clones
+test the joint physical patch against all seen validation tasks under per-edit
+and cumulative old-task harm caps. A failed joint proposal can fall back to
+passing per-column subsets or their union. The installed patch can move
+incoming weights, biases, log precision and the matching Adam moments.
+
+Scheduled functional rounds then audit same-tier inhibition on shared, reused
+and fresh columns and recoverable pruning on fresh columns. The no-edit
+comparator includes any installed promotion. At most one inhibition or prune
+patch wins on validation objective, simultaneous bootstrap and old-task harm.
+With promotions off the controller records shadow nominations. With structure
+off it still gathers usage and evaluates the comparator while installing zero
+edits.
 
 ## 4. Exact Matches, Deviations, and Missing Ideas
 
@@ -639,7 +676,9 @@ caps.
 
 - Two-level architecture: implemented through support control plus internal
   shell/certificate control.
-- Split-MNIST five-task setup: implemented exactly as binary digit pairs.
+- Split-MNIST presents five successive digit pairs. The default Class-IL
+  classifier predicts across all ten digits, including classes outside the
+  current pair. Task-IL maps each supplied pair onto the same two outputs.
 - Column pool size and partition: defaults match 20 total, 2 shared, 15
   adaptive, 3 reserve.
 - Sparse active support: 2 shared plus 3 nonshared columns.
@@ -661,8 +700,9 @@ caps.
 - One-swap neighborhood count differs: code adaptive-only neighbors are
   `3 * 12 = 36` in the default state, while the paper's simplified count uses
   a larger inactive pool.
-- Task-local heads are represented by target remapping plus task query and a
-  shared two-output graph, not five physically distinct heads.
+- In the Task-IL control a single two-output graph serves all pairs through
+  target remapping, saved supports and task queries. The Class-IL default
+  uses global digit labels, a single ten-output graph and a zero query.
 - Patch tokenization keeps the paper's raw patches and coordinates but has
   no shared learned embedding, which every task would train outside the support
   mask; the Split-MNIST runner uses one flattened `28 x 28` token instead of
@@ -671,8 +711,8 @@ caps.
   depth nodes, and `l_micro`, with implementation-specific lateral wiring.
 - Internal Bayesian state is a precision/certificate approximation rather than
   full posterior inference.
-- All four runners train with backprop; the MNIST runners can also use the
-  predictive-coding learner.
+- All four runners default to backpropagation. Both MNIST runners also provide
+  the predictive-coding learner.
 - The composer operates over pooled column features rather than directly
   exposing a final per-token attention output.
 - Paper-reported offline audit result tables are not part of the implementation
@@ -682,33 +722,40 @@ caps.
 - For Split-CIFAR-10, exhaustive support search is replaced by restricted column
   reuse (one learned column may replace one fresh column), and the per-step shell
   edits are replaced by audited shell adaptation rounds at fixed epochs.
-- Shell promotion/demotion on Split-CIFAR-10 exchanges unit labels rather than moving
-  parameters between physical slots.
+- The Split-CIFAR-10 reference exchanges unit labels. Its physical-swap
+  control exchanges eligible nonkernel parameters and their corresponding
+  Adam moments after a harm audit.
 
 ### Missing or Future-Facing Ideas
 
-- Learned top-level selector policy: not implemented as the primary controller.
-  Exact search and replay-bank proposal are the implemented mechanisms.
+- The training support policies are the MNIST teacher search and the CIFAR
+  restricted allocator. The fitted prototype router serves Split-MNIST
+  inference. A router that controls the training trajectory or routes
+  Split-CIFAR-10 images remains future work.
 - Class-incremental CIFAR-10 (a shared ten-way head) is not implemented; the
   CIFAR continual-learning runner is task-incremental.
 - Reinforcement-learning extension: conceptual only.
 - Transformer/wavelet integration: conceptual only.
 - Quantitative verification of adequacy parameters `epsilon_app`, `g`, and `h`:
   not implemented as a measurement suite.
-- Explicit confusion-graph analysis over tasks: only indirect overlap/support
-  diagnostics exist.
+- Task-confusion graphs remain future work. Split-MNIST Class-IL currently
+  reports a ten-class confusion matrix, per-digit recall, and accuracy split by
+  whether routing chose the example's own support.
 
 
 ## 5. Pseudocode Summary
 
-The Split-MNIST path can be summarized as:
+Default Split-MNIST Class-IL trains a fresh model and acquires one router
+bank. At each boundary it reports ten-way accuracy on mixed test images from
+all digit pairs seen so far.
 
 ```text
-cfg = make_hibacaml_config("default")
-tasks = build_split_mnist_tasks(cfg, limit=None)
+cfg = default MNIST config with runner overrides, run seed, task_local_heads=False
+tasks = build_split_mnist_tasks(cfg) with zero composer queries and sealed per-pair test loaders
 structure = create_hibacaml_structure(cfg, inference, FeedforwardStateInit())
 params = initialize_params(structure, seed)
-trainer = HiBaCaMLBackpropTrainer or HiBaCaMLPCTrainer(cfg, structure, params, tasks)
+trainer = HiBaCaMLBackpropTrainer(cfg, structure, params, tasks)
+router = empty bank for the selected MNIST routing profile
 
 for task in tasks:
     if task has no current support:
@@ -720,35 +767,44 @@ for task in tasks:
         accepted_support = replay/local/original reselection(best rollout)
         trainer.set_current_support(task, accepted_support, phi)
 
-    for epoch, batch in task.train_loader:
-        params, optimizer_state, losses, state = compiled_update(
-            params, optimizer_state, batch, support, rng
-        )
-        params = shell_controller.apply_structural_edits(params, state, support, phi)
-        audit demotion swaps periodically
-        refresh certificates periodically
-        audit local support one-swaps periodically
+    for each epoch:
+        for batch in task.train_loader:
+            update model and continuous optimizer state on the current support
+            apply the selected shell editor and refresh its certificates
+            run demotion, certificate refresh and local support maintenance when due
+        evaluate current-task validation under the supplied support, restoring training RNG
 
-    freeze support snapshot
-    evaluate all frozen supports
-    export_task_artifacts(trainer, task_id)
-    save_checkpoint(trainer, task_id)
+    freeze the actual training support and report supplied-support validation
+    save the model checkpoint
+    acquire one router entry from ordered raw current-task fit images and the frozen support
+    save and verify the cumulative bank paired to the checkpoint
+    for each mixed batch of seen test images:
+        route raw images, group by selected support, predict from original normalized images
+        restore row order and score the ten-way predictions against global digit labels
+    verify observation preserved learning state, then write predictions and summary
 ```
 
-The Split-CIFAR-10 path replaces boundary search and per-step shell edits:
+With `PROTOCOL = "task_il"`, Split-MNIST uses task queries and a binary graph.
+It reports test performance under saved supports and exports the Task-IL
+snapshots. Backprop can additionally acquire the router and evaluate it on
+validation against the supplied support with the same zero query.
+
+Split-CIFAR-10 defaults to restricted reuse and role relabelling.
 
 ```text
 cfg = make_hibacaml_config("cifar") with the Split-CIFAR-10 overrides
 tasks = build_split_cifar_tasks(cfg)
-trainer = HiBaCaMLBackpropTrainer(cfg, structure, params, tasks)
+structure, trainer = build_trainer(cfg, tasks, "backprop", shared_k_connectivity="kernel-only")
+initialize physical tier labels before T0
 
 for task in tasks:
-    if task is not the first:
-        protect the stem, composer maps and shared columns (write policy)
-    condition = restricted column reuse:
-        fresh draw vs. one-learned-column variants, each trained briefly
-        on an isolated copy and scored on all seen validation tasks
-    install condition's support and write policy on the real model
+    if task is T1:
+        record the post-T0 protected leaf values before selection
+    if task is T0: choose fresh
+    else: trial fresh, one-learned-column variants and diagnostic null on clones
+          choose fresh or a qualifying learned-column variant using validation
+    commit the condition's support on the real model
+    from T1 onward, install the condition's write policy before training
 
     for epoch in range(epochs_per_task):
         for batch in task.train_loader:
@@ -756,7 +812,9 @@ for task in tasks:
                                                       batch, support, write_policy, rng)
             refresh certificates periodically
         if a shell-adaptation round is scheduled:
-            audited relabel / inhibition / pruning (at most one parameter edit)
+            observe usage and the current validation comparator
+            perform eligible relabels or audited physical swaps
+            on functional rounds, audit inhibition/pruning and install at most one
         validate
 
     freeze support snapshot

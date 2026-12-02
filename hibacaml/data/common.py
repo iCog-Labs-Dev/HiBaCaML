@@ -133,15 +133,12 @@ def _stratified_train_validation_indices(
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be strictly between 0 and 1")
     labels = np.asarray(labels)
-    classes = np.unique(labels)
+    classes, class_counts = np.unique(labels, return_counts=True)
     target_validation = int(round(labels.shape[0] * validation_fraction))
 
     # Largest-remainder apportionment: floor each class, then hand the leftover
     # slots to the largest fractional parts, ties broken by ascending class id.
-    ideal = np.array(
-        [np.sum(labels == class_id) for class_id in classes],
-        dtype=np.float64,
-    ) * validation_fraction
+    ideal = class_counts.astype(np.float64) * validation_fraction
     counts = np.floor(ideal).astype(np.int64)
     order = np.argsort(-(ideal - counts), kind="stable")
     counts[order[: target_validation - int(counts.sum())]] += 1

@@ -49,6 +49,15 @@ def _shell_occupancy(node_params: NodeParams, shell_name: str) -> jnp.ndarray:
     return jnp.mean(live.astype(jnp.float32))
 
 
+SLOT_SWAP = "slot_swap"
+ROLE_RELABEL = "role_relabel"
+
+
+def validate_shell_mode(mode):
+    if mode not in (SLOT_SWAP, ROLE_RELABEL):
+        raise ValueError(f"unknown shell edit mode {mode!r}")
+
+
 class ShellController:
     """Structural editing of column shells."""
 
@@ -238,6 +247,12 @@ class ShellController:
 
         entries = self._active_node_entries(active_columns)
         node_names = tuple(node_name for _, node_name in entries)
+        params = self._edit_nodes(params, graph_state, node_names, phi)
+        self.certificates.refresh_certificates(params, graph_state, persistent_state)
+        return params
+
+    def _edit_nodes(self, params, graph_state, node_names, phi, *, exchange_roles=None):
+        """Edit in tier order. A role exchange changes membership only."""
         decisions, inhibitions = self._project_structural_decisions(
             params,
             graph_state,
@@ -254,7 +269,7 @@ class ShellController:
 
         updated_nodes = dict(params.nodes)
         targets = self.cfg.exact_search.semantic_targets
-        for node_index, (_, node_name) in enumerate(entries):
+        for node_index, node_name in enumerate(node_names):
             updated_node = self._apply_inhibition(
                 updated_nodes[node_name],
                 inhibitions[node_index],
@@ -286,18 +301,15 @@ class ShellController:
                     float(promotion_gaps[node_index, pair_index])
                     > phi.replacement_margin_base
                 ):
-                    updated_node = self._swap_units(
-                        updated_node,
-                        inner_shell,
-                        inner_index,
-                        outer_shell,
-                        outer_index,
-                    )
+                    if exchange_roles is None:
+                        updated_node = self._swap_units(
+                            updated_node, inner_shell, inner_index, outer_shell, outer_index,
+                        )
+                    else:
+                        exchange_roles(node_name, inner_shell, inner_index, outer_shell, outer_index)
             updated_nodes[node_name] = updated_node
 
-        params = params._replace(nodes=updated_nodes)
-        self.certificates.refresh_certificates(params, graph_state, persistent_state)
-        return params
+        return params._replace(nodes=updated_nodes)
 
     def demotion_swap_candidates(
         self,

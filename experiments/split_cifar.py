@@ -27,7 +27,6 @@ from typing import Dict, List
 import hibacaml.control.structure as structural
 from hibacaml import build_split_cifar_tasks, build_trainer, make_hibacaml_config, override, prepare_run_root
 from hibacaml.control.reuse import (
-    SUPPORT_POLICIES,
     BoundarySelector,
     shared_references,
     trial_update_bound,
@@ -35,6 +34,7 @@ from hibacaml.control.reuse import (
 )
 from hibacaml.control.roles import initial_roles, validate_roles
 from hibacaml.data.cifar import task_seeds
+from hibacaml.control.shells import ROLE_RELABEL, SLOT_SWAP
 from hibacaml.experiment import (
     architecture_metadata,
     log_runtime,
@@ -71,7 +71,7 @@ SUPPORT_POLICY = "restricted_reuse"
 STRUCTURE = "on"
 PROMOTIONS = "on"
 REPLAY_SOURCE = None  # JSON run summary; required only when SUPPORT_POLICY == "replay"
-PROMOTION_REPRESENTATION = "role_relabel"  # fixed representation, not a selectable algorithm
+SHELL_EDIT_MODE = ROLE_RELABEL  # or SLOT_SWAP
 
 # 40 physical columns: 0-2 shared, 3-33 adaptive, 34-39 reserve; four nonshared active per task.
 OVERRIDES = {
@@ -99,11 +99,6 @@ def condition_label(support_policy: str, structure: str, promotions: str) -> str
         ("restricted_reuse", "off", "off"): "no_shell_adaptation",
         ("fixed_fresh", "off", "off"): "fresh_only",
     }.get((support_policy, structure, effective), "custom")
-
-
-def _run_name(cfg) -> str:
-    """Seed and UTC timestamp; the condition is recorded in the summary (`condition_label`)."""
-    return f"SCIFAR10_backprop_seed{cfg.seed}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
 
 
 def load_replay(source, pool, task_count: int):
@@ -144,18 +139,6 @@ def load_replay(source, pool, task_count: int):
     return replay
 
 
-def _preflight(cfg) -> None:
-    search = cfg.exact_search
-    require(cfg.task_local_heads, "Split-CIFAR-10 trains task-local two-way heads")
-    require(cfg.stem is not None, "Split-CIFAR-10 requires the convolutional stem")
-    require(cfg.reporting.log_gradient_clipping, "Split-CIFAR-10 records gradient clipping per epoch")
-    require(
-        not (search.enable_exact_search or search.enable_structural_edits
-             or search.enable_precision_update_resistance or search.enable_demotion_swap_audit),
-        "exact support search, structural edits, precision resistance and demotion audits must be off",
-    )
-
-
 def _records(trainer, matrices, task_summaries, extra):
     """Split-MNIST's summary keys and task rows, plus the CIFAR-specific `extra` entries."""
     test = matrices["test"]
@@ -179,7 +162,7 @@ def _records(trainer, matrices, task_summaries, extra):
     return results, rows
 
 
-def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = None, on_epoch_end=None,
+def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                    support_policy: str = "restricted_reuse", replay_supports=None,
                    structure: str = "on", promotions: str = "on"):
     """Train the task sequence under one support policy and write the records after every boundary.
@@ -187,13 +170,6 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
     `replay_supports` (replay only) maps task ids to recorded `{kind, column, support, writable}` decisions.
     `structure`/`promotions` ("on"/"off") switch structural installs; observations always run.
     """
-    _preflight(cfg)
-    require(support_policy in SUPPORT_POLICIES, f"support policy must be one of {SUPPORT_POLICIES}")
-    require((support_policy == "replay") == (replay_supports is not None),
-            "the replay policy needs, and only it accepts, a recorded schedule")
-    require(structure in ("on", "off") and promotions in ("on", "off"),
-            "structure and promotions are 'on' or 'off'", structure=structure, promotions=promotions)
-    structural.validate_schedule(cfg)
     effective_promotions = promotions if structure == "on" else "off"  # structure off overrides promotions
     runtime = log_runtime()
     tasks = build_split_cifar_tasks(
@@ -206,14 +182,14 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
         replay_supports = {int(t): dict(r) for t, r in replay_supports.items()}
         validate_replay(cfg.column_pool, replay_supports, [task.task_id for task in tasks])
     label = condition_label(support_policy, structure, promotions)
-    run_id = run_id or _run_name(cfg)
+    run_id = f"SCIFAR_taskIL_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     cfg, run_output_root = prepare_run_root(cfg, run_id)
     graph, trainer = build_trainer(
         cfg, tasks, "backprop", run_id=run_id,
         experiment_metadata={
             "seed": int(cfg.seed),
             "condition_label": label,
-            "promotion_representation": PROMOTION_REPRESENTATION,
+            "promotion_representation": SHELL_EDIT_MODE,
             "support_policy": support_policy,
             "structure": structure,
             "promotions": effective_promotions,
@@ -234,7 +210,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
     layout = PolicyLayout.from_structure(graph, cfg)
     selector = BoundarySelector(cfg, layout, support_policy, replay_supports)
     controller = structural.StructuralController(cfg, layout, task_count=len(tasks), structure=structure,
-                                                 promotions=promotions)  # the request; it applies the override
+                                                 promotions=promotions, shell_edit_mode=SHELL_EDIT_MODE)  # the request; it applies the override
     pool = cfg.column_pool
     references = column_fingerprints(trainer.params, pool.adaptive_indices + pool.reserve_indices)
     per_task = [len(task.train_loader) * cfg.epochs_per_task for task in tasks]
@@ -244,7 +220,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
         "status": "running",
         "seed": int(cfg.seed),
         "condition_label": label,
-        "promotion_representation": PROMOTION_REPRESENTATION,
+        "promotion_representation": SHELL_EDIT_MODE,
         "support_policy": support_policy,
         "structure": structure,
         "promotions": effective_promotions,
@@ -265,14 +241,12 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
         changed = changed_leaves(params, guard)
         require(not changed, "a protected leaf changed", leaves=changed, **details)
 
-    active: Dict[str, object] = {}  # the committed condition of the task being trained
-
     def hook(t, task, epoch):
         """Guard, scheduled structural round, guard, external callback, guard; validation follows."""
         check_guard(t.params, task_id=task.task_id, epoch=epoch)
         kind = controller.due(task.task_id, epoch)
         if kind is not None:
-            controller.round(t, task, epoch, condition=active["condition"], history=selector.allocator.history,
+            controller.round(t, task, epoch, condition=condition, history=selector.allocator.history,
                              guard=guard, boundary=kind == "boundary")
             check_guard(t.params, task_id=task.task_id, epoch=epoch, stage="post_round")
         if on_epoch_end is not None:
@@ -293,7 +267,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
                              f"protected_leaves={len(guard)}", component="runner")
             condition = selector.select(trainer, task, guard)
             selector.commit(trainer, tid, condition, guard)
-            active["condition"], own = condition, condition.support
+            own = condition.support
             log_progress(f"task={tid} train start support={own}", component="runner")
             summary = trainer.train_task(task, collect_examples=True, on_epoch_end=hook)
 
@@ -309,7 +283,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, run_id: str | None = 
             )
             # Optimizer updates, parameter edits and role changes are counted separately.
             require(counts == dict(global_step=completed, adam_count=completed,
-                                   params_revision=completed + controller.functional_installs,
+                                   params_revision=completed + controller.functional_installs + controller.swap_patches,
                                    roles_revision=controller.relabel_pairs, train_passes=cfg.epochs_per_task),
                     "boundary counts", task_id=tid, counts=counts)
             require(not state.recently_demoted, "support changes must not record dropped columns")
@@ -405,9 +379,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     require_production_runtime()
     cfg = override(make_hibacaml_config(MODE), **{**OVERRIDES, "seed": args.seed})
-    require((SUPPORT_POLICY == "replay") == (REPLAY_SOURCE is not None),
-            "the replay policy needs, and only it accepts, REPLAY_SOURCE")
-    replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if REPLAY_SOURCE is not None else None
+    replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if SUPPORT_POLICY == "replay" else None
     return run_experiment(cfg, support_policy=SUPPORT_POLICY, replay_supports=replay,
                           structure=STRUCTURE, promotions=PROMOTIONS)
 

@@ -33,7 +33,7 @@ def task_seeds(seed: int, task_id: int) -> Dict[str, int]:
 
 def _load_cifar_arrays() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load the raw uint8 CIFAR-10 arrays with flat integer labels."""
-    # JAX is already required; selecting it keeps keras off a TensorFlow backend
+
     os.environ.setdefault("KERAS_BACKEND", "jax")
     from keras.datasets import cifar10
 
@@ -67,7 +67,8 @@ def _preflight(
     validation_fraction: float,
     eval_batch_size: int | None,
 ) -> Tuple[int, int]:
-    """Reject settings that would build a different protocol; returns (tasks, eval batch)."""
+    """Reject settings that would build a different protocol; returns."""
+
     if cfg.task_local_heads != split:
         raise ValueError(
             "Split-CIFAR-10 requires task_local_heads=True"
@@ -108,11 +109,8 @@ def build_full_cifar_task(
     augment: bool = True,
     eval_batch_size: int | None = None,
 ) -> Task:
-    """Build one ten-class CIFAR-10 task; split and loader seeds are both `cfg.seed`.
+    """Build one ten-class CIFAR-10 task; split and loader seeds are both `cfg.seed`."""
 
-    Training drops its last partial batch; each pass reshuffles, so no example is
-    permanently excluded. Held-out loaders use `eval_batch_size` (default `cfg.batch_size`).
-    """
     _, eval_batch = _preflight(
         cfg,
         split=False,
@@ -158,13 +156,8 @@ def build_split_cifar_tasks(
     augment: bool = True,
     eval_batch_size: int | None = None,
 ) -> Tuple[Task, ...]:
-    """Build an ordered Task-IL prefix of the five CIFAR-10 class pairs.
-
-    Each pair keeps official order, is split stratified on its original labels and
-    maps its first class to output 0. `task_seeds` gives each task independent split
-    and training streams; model initialization still uses `cfg.seed`. `limit` caps
-    the prefix without changing `cfg.num_tasks`.
-    """
+    """Build an ordered Task-IL prefix of the five CIFAR-10 class pairs."""
+    
     count, eval_batch = _preflight(
         cfg,
         split=True,
@@ -176,23 +169,23 @@ def build_split_cifar_tasks(
 
     tasks = []
     for task_id, classes in enumerate(TASK_CLASS_PAIRS[:count]):
-        train_mask = np.isin(train_y, classes)
+        pair_rows = np.flatnonzero(np.isin(train_y, classes))
         test_mask = np.isin(test_y, classes)
-        pair_x, pair_y = train_x[train_mask], train_y[train_mask]
-        if not len(pair_y) or not np.any(test_mask):
+        if not len(pair_rows) or not np.any(test_mask):
             raise ValueError(f"task {task_id} classes={classes} has an empty training or test split")
         seeds = task_seeds(cfg.seed, task_id)
         fit, validation = _stratified_train_validation_indices(
-            pair_y, validation_fraction=validation_fraction, seed=seeds["split"]
+            train_y[pair_rows], validation_fraction=validation_fraction, seed=seeds["split"]
         )
         if not len(fit) or not len(validation):
             raise ValueError(f"task {task_id} classes={classes} has an empty fit or validation split")
+        fit, validation = pair_rows[fit], pair_rows[validation]
         task = make_task(
             task_id,
             classes,
             cfg,
-            train=(pair_x[fit], pair_y[fit]),
-            validation=(pair_x[validation], pair_y[validation]),
+            train=(train_x[fit], train_y[fit]),
+            validation=(train_x[validation], train_y[validation]),
             test=(test_x[test_mask], test_y[test_mask]),
             normalize=_normalize,
             train_seed=seeds["training"],

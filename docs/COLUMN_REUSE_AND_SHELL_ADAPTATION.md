@@ -11,14 +11,13 @@ MNIST path, and the write protection they rely on:
   `hibacaml/control/roles.py`) edits the inside of columns during training: it
   promotes useful shell units inward, inhibits redundant ones and prunes weak ones.
 
-Both controllers judge every change on validation data, test candidate changes on
-isolated copies of the model, and install a change only when it improves a fixed
-objective under a bootstrap test without costing any old task more than 1% of its
-validation predictions. The exceptions are label promotions, which leave the
-model's function unchanged and are checked for exactly that instead, and pruning
-proposals, which are drawn from a training batch (section 3.6). The background (columns, shells, certificates) is in
-[ALGORITHM.md](ALGORITHM.md); the runner's settings and outputs are in
-[EXPERIMENTS.md](EXPERIMENTS.md).
+In the default configuration, the teacher can replace a fresh column with a
+learned one when its short trial passes a paired validation bootstrap and an
+old-task harm cap. Inhibition and pruning use the same gain test and an
+additional cumulative harm cap. A role relabel must preserve predictions and
+per-example cross-entropies exactly under fixed certificates. Physical swaps
+must pass the old-task harm caps. See the
+[algorithm](ALGORITHM.md) and [runner settings](EXPERIMENTS.md).
 
 Terms: tasks are `T0` to `T4` in order. A column's *support* membership makes it
 active for a task. Each column has a feature pool and five shell nodes, `B`, `K0`,
@@ -40,17 +39,19 @@ From `T1` onward, the runner installs a `WritePolicy`
   fastest. The task's fresh columns learn at rate 1.
 
 Installing any policy also freezes the convolutional stem and the composer's
-feature and output maps. The compiled update masks protected gradients before the
+`feature_proj` and `out_proj` weights. The compiled update masks protected gradients before the
 gradient clip, masks and scales the AdamW update, and finally restores the original
 bytes of every protected coordinate, so protected values stay exactly unchanged
 (signed zeros included), not merely close.
 
-Before `T1`'s support is chosen, the runner records a byte digest of every frozen
-leaf: the stem, the composer maps, the shared columns' kernel and feature-pool
-leaves. When a column is reused for the first time, its kernel and feature-pool
+Before `T1`'s support is chosen, the runner records byte digests for the
+permanent protections on the stem, composer maps, and shared columns' kernel
+and feature-pool leaves. When a column is reused for the first time, its kernel and feature-pool
 leaves are added. These references are never refreshed. The runner checks them
 after every epoch, after every shell-adaptation round and at every task boundary,
-and stops with an `IntegrityError` naming any leaf that changed. The summary's
+and stops with an `IntegrityError` naming any leaf that changed. A separate
+boundary-to-boundary check covers every adaptive and reserve column outside
+the current support. The summary's
 `protection_activation_step` is the first optimizer update covered (1,051, the first
 update of `T1`).
 
@@ -64,7 +65,7 @@ without consuming anything:
 
 - **fresh**: the four lowest-index unused adaptive columns. At `T0` this is the only
   condition (columns 3-6).
-- **reuse** (`reuse_col<c>`): for every column `c` in an earlier task's support, the
+- **reuse** (`reuse_col<c>`): for each distinct nonshared column `c` in a committed support, the
   first three fresh columns plus `c`. The highest fresh column is the only slot that
   can be displaced.
 - **null** (`null_col<r>`): the first three fresh columns plus the first reserve
@@ -129,19 +130,21 @@ margin = max(0, 95th percentile of Z, method "higher")
 L_c    = G_c - margin
 ```
 
-so `L_c` is a lower bound that holds for all candidates simultaneously. The null
-condition is evaluated but never enters this family.
+The bootstrap estimates simultaneous lower bounds on the gains across the learned
+candidates. The null trial contributes to the diagnostics and row-pairing check.
+Only fresh and the learned candidates enter the bootstrap.
 
 The harm cap compares integer correct counts with fresh on each old task:
 `lost = correct(fresh) - correct(c)`, and the task passes when
-`100 * lost <= 1 * examples` (at most 1% of its validation examples).
+`100 * lost <= 1 * examples`. The cap is a net decrease in correct predictions
+of at most one percentage point per old task.
 
 ### 2.4 Decision and commit
 
 A learned candidate qualifies only if `G_c > 1e-12`, `L_c > 1e-12` and every old task
 passes the harm cap. The qualifying candidate with the lowest `J` wins, ties going to
-the lower column index; if none qualifies, fresh wins. The decision rule
-(`decide`) and the bootstrap are shared with shell adaptation.
+the lower column index. If none qualifies, fresh wins. Inhibition and pruning
+share this decision rule (`decide`) and bootstrap.
 
 Only the decision reaches the real model: the allocator commits the condition, the
 reused column's references are added to the protection digest on its first reuse,
@@ -155,21 +158,28 @@ The runner's `SUPPORT_POLICY` setting selects how supports are chosen:
 
 - `restricted_reuse` (default): the trials above;
 - `fixed_fresh`: always the fresh condition, with no trials;
-- `replay`: the supports recorded in an earlier run summary. Each recorded choice is
-  validated against the permitted conditions before training starts.
+- `replay`: read the selected conditions from `REPLAY_SOURCE`, with no trials.
+  The reader accepts current `support_selection.boundaries[].selected` records
+  and historical `pilot.selection.decisions`. It validates each requested task's
+  kind, reused column, support tuple and newly writable columns against the
+  chronological allocation before training.
 
 Trial updates are counted from the optimizer's step counter on each clone (also
 when a trial fails part-way) and reported separately from main training. With five
 tasks the trials run at most `35 * (6 + 10 + 14 + 18) = 1,680` updates (fresh, every
-earlier column and the null at each boundary); reuse shrinks later candidate lists.
+earlier nonshared column and the null at each boundary). Reuse can shrink later
+candidate lists. The maximum is 6,930 optimizer updates including main training.
+Fixed-fresh and replay execute only the 5,250 main updates in the full profile.
 
-`run_summary.json` records, under `support_selection`, each boundary's fresh draw,
-candidates, unused columns before and after, seeds, bootstrap margin, selected
-condition and displaced column, and one row per condition: `J` and its terms,
-per-task accuracy and cross-entropy, gain, lower bound, harm against fresh and
-against the model before the trial, the current-task accuracy difference to fresh in
-percentage points, and rejection reasons. It also records the committed history and
-the update accounting.
+`run_summary.json` records each boundary's fresh draw, candidates, unused columns
+before and after, selected condition and displaced column under `support_selection`.
+Trial boundaries also record the seeds, bootstrap margin and trial results.
+Each trial reports `J` and its terms, per-task accuracy and cross-entropy, harm
+against fresh and the model at task start, and the current-task accuracy
+difference to fresh in percentage points. Only the learned candidates have gain,
+lower bound, qualification and rejection reasons. Boundaries without trials have an
+empty `conditions` map and zero trial updates. The summary includes committed
+support history and separate main/trial update counts.
 
 ## 3. Audited Shell Adaptation
 
@@ -185,11 +195,12 @@ that epoch's validation:
 A five-task run therefore has 23 rounds. Rounds perform no optimizer update and
 never run inside support trials.
 
-Every round first evaluates the unchanged model, the `no_edit` comparator, on the
-validation split of every seen task, then samples unit usage. Promotion and
-parameter edits follow as below.
+Every round first evaluates the current model on the validation split of every
+seen task, records `comparator_J`, and samples unit usage. Promotion runs before
+the inhibition/pruning audit. An installed promotion supplies the updated
+validation reports and per-example arrays for that audit's `no_edit` comparator.
 
-| Round | Promotion | Parameter edits |
+| Round | Promotion opportunity | Inhibition/pruning opportunities |
 |---|---|---|
 | Audit, epoch 5 | none | inhibition |
 | Audit, epochs 10-20 | tier 3 to tier 2 | inhibition, pruning of label 3 |
@@ -219,7 +230,7 @@ context task, the current task, the epoch and a fixed tag. It runs inference und
 that task's support without refreshing certificates. The original loaders and the
 random key are untouched.
 
-### 3.4 Promotion by relabelling
+### 3.4 Promotion and demotion
 
 For each eligible node, with outer label `o` (3, or 2 in a handoff round) and inner
 label `o - 1`:
@@ -234,7 +245,7 @@ label `o - 1`:
    contexts than the promoted unit.
 5. Units that already moved during the current task are excluded (dwell).
 
-At most one pair per node is installed. Installation exchanges the two units'
+Each round can install at most one pair per node. With the default `SHELL_EDIT_MODE = ROLE_RELABEL`, installation exchanges the two units'
 labels, increases the role revision by the number of pairs, and rebuilds the write
 policy's unit-scale table from the new labels. No parameter, optimizer moment,
 random key or certificate changes. The runner then re-evaluates every seen
@@ -245,6 +256,23 @@ write rates from the next update.
 
 With promotions switched off, the same pairs are recorded as *shadow* nominations;
 they are not installed and do not count toward dwell.
+
+With `SHELL_EDIT_MODE = SLOT_SWAP`, nominations exchange nonkernel incoming
+weights, biases, log precision and the matching Adam moments. In the recurrent
+matrices, the controller zeros the exchanged rows and columns and transfers the
+two self-diagonal values. Role labels stay in their physical slots.
+
+The controller audits the joint set of physical patches on a clone against the
+per-edit and cumulative old-task harm caps. If that set fails, it audits
+per-column subsets. It uses a sole passing nonempty subset directly and tries
+the union when several pass. If the union fails, it selects the passing subset
+with the lowest `J`, breaking ties by lower column index. With no passing
+nonempty subset, the controller installs no swap. Each installed set must
+reproduce the audited predictions exactly and the per-example cross-entropies
+within `1e-6`. A passing physical
+swap can change the function and supplies the comparator for subsequent inhibition
+or pruning. Physical-swap acceptance uses the harm caps without a bootstrap gain
+requirement.
 
 ### 3.5 Same-tier inhibition
 
@@ -280,15 +308,16 @@ units carrying that label are scored:
 
 Medians and quantiles are over all units of the label, live or not. A unit is a
 weak live unit when it meets all three conditions. The node with the most weak live
-units wins, and all of them are pruned; ties go to the node with higher mean label
-redundancy, then to the earlier node; each column-label hit is a separate proposal.
+units supplies all its weak live units to one proposal. Ties go to the node with
+higher mean label redundancy, then to the earlier node. Each column-label hit
+produces a separate proposal for validation.
 
 Pruning a unit zeroes its incoming weight column and bias, zeroes the incoming
 recurrent column for K nodes (each unit's connection into the pruned unit), sets
 its log precision to `-4.0`, and zeroes the matching Adam first and second moments.
-The pruned unit's own outgoing recurrent weights, downstream weights and kernel
-units are untouched, and nothing is permanently masked: later
-training can regrow the unit.
+The recurrent column includes the self-connection. Outgoing connections to
+unpruned units and downstream weights retain their values. Later training can
+regrow a pruned unit.
 
 ### 3.7 Proposals, audit and installation
 
@@ -303,16 +332,18 @@ They get IDs `<family>_<index>` with a two-digit index (`S-INH_00`), numbered
 across all rows. More than 16 rows stops
 the run as an error; the Split-CIFAR-10 layout reaches at most 15.
 
-Each proposal becomes a sparse *patch*: the exact parameter and moment coordinates
-it changes, with their old and new values, bound to digests of the model and role
-labels it was built from. A patch that changes nothing is a *no-op*; a patch whose
-edits equal an earlier one is an *alias*. Neither is audited. No patch may touch a
-protected leaf.
+A sparse *patch* lists the exact parameter and moment coordinates changed by a
+proposal and their old and new values. Digests bind the patch to its parent
+parameters, optimizer state and role labels. The controller records empty
+patches as `noop`, then fingerprints nonempty edits to identify duplicates as
+`alias`. Only unique nonempty patches reach the validation audit. Every patch
+must preserve protected leaves.
 
 Each remaining patch is applied to its own isolated copy of the model, with no
 optimizer update, and evaluated on every seen task's validation split. The family is
 scored against `no_edit` with the same objective `J`, the same simultaneous
-bootstrap and the same decision rule as column reuse. All audits in a round share one bootstrap seed.
+bootstrap and the same decision rule as column reuse. The round uses one set of
+bootstrap draws across the functional candidates and their comparator.
 A patch qualifies only if, on every old task, it passes both:
 
 ```text
@@ -324,15 +355,13 @@ cumulative:  100 * (net_lost + lost) <= examples
 earlier installed edits. It is signed (improvements earn credit back), carries
 across tasks and is never reset; ordinary training drift does not count.
 
-At most one patch is installed per round: the lowest `J`, then lowest column, then
-earliest proposal. Installation:
-
-1. revalidates the patch against the current model;
-2. installs parameters and moments in one step;
-3. increases the parameter revision by one;
-4. discards the cached graph state;
-5. verifies that only the patch's coordinates changed and no protected leaf moved;
-6. re-evaluates every seen task.
+At most one inhibition or pruning patch can win per audit round, in addition to
+any promotions already installed. Among qualifying candidates the lowest `J`
+wins, then the lowest column, then the earliest proposal. The controller
+revalidates the winning patch against the live model, installs its parameter and
+moment edits, increments the parameter revision by one, and clears the cached
+graph state. It checks the changed coordinates and protected leaves before
+re-evaluating every seen task.
 
 The result must match the audit exactly in correct counts and within `1e-6` in
 per-example cross-entropy. If any step fails, the previous model, optimizer state,
@@ -347,31 +376,37 @@ Revisions must change by exactly the installed parameter edits and label exchang
 and a round that installs nothing must leave the whole learning state unchanged.
 Rounds cannot nest, and each (task, epoch, round kind) runs at most once.
 
-`run_summary.json` records, under `structural_control`:
+`run_summary.json` groups the following records under `structural_control`.
 
-- the switches and schedule;
-- every round, with its comparator `J`, installs and a status per mechanism family
-  (`S-PROMOTE` and `R-PROMOTE` are label promotions in shared columns and in the
-  reused column; the other four are the proposal families above);
-- every proposal row: family, column, coordinates changed, `J`, gain, lower bound,
-  per-task harm, whether it qualified and was selected, a status (`noop`, `alias`
-  or `audited`) and rejection reasons;
-- the installed and shadow label exchanges;
-- the harm ledger: per install, predicted and realized old-task losses, the net
-  cumulative loss, and separately the old-task changes during ordinary training
-  between rounds;
-- totals and activity counts.
+- Switches and schedule, including requested and effective promotions.
+- Each round’s starting comparator `J`, install counts and family statuses.
+  `S-PROMOTE` and `R-PROMOTE` identify nominations in shared and reused columns.
+- Every inhibition or pruning proposal, with its ID, column, coordinate count,
+  selection flag and status (`noop`, `alias` or `audited`). An alias names the
+  original proposal. Audited rows also give `J`, gain, lower bound, per-task
+  harm, qualification and rejection reasons.
+- Individual promotion nominations marked `installed`, `shadow` or, in physical
+  mode, `not_installed`.
+- The harm ledger, including predicted and observed changes in correct counts at each
+  installation, cumulative net loss of correct predictions, and training drift between rounds.
+- Totals and activity counts.
 
-The family statuses are:
-- `switched_off`;
-- `not_due`;
-- `no_proposal`;
-- `noop_or_alias`;
-- `failed_acceptance`: no proposal passed the acceptance checks;
-- `qualified_not_selected`: passed, but another family's proposal won;
-- `installed`.
+Each family receives one status per round.
 
-Activity counts count rounds; `relabel_pairs` counts individual label exchanges.
+- `switched_off` when the applicable switch disables the family
+- `not_due` when the round does not schedule the family
+- `no_proposal` when a scheduled family produces none
+- `noop_or_alias` when all its functional proposals are empty or duplicates
+- `failed_acceptance` when the family has audited proposals and none qualify
+- `qualified_not_selected` when at least one proposal qualifies and another family wins
+- `not_installed` when a physical-promotion family had nominations and installed none
+- `installed` when the controller installs an edit from the family
+
+Activity counts are rounds per family and status. The `totals` section records
+individual label exchanges in `relabel_pairs`, accepted inhibition/pruning patches
+in `functional_installs`, and physical promotion patches in `swap_patches` only
+when the physical editor is selected. A family can install some physical
+nominations while others carry the individual status `not_installed`.
 
 `STRUCTURE = "off"` keeps the comparator, the usage sampling and shadow nominations
 but installs nothing. `PROMOTIONS = "off"` keeps inhibition and pruning and records
@@ -384,12 +419,14 @@ Three counters are kept separately:
 - **optimizer updates** (`global_step`, equal to the Adam step count): 1,050 per
   task, 5,250 for five tasks; support trials run on clones and are counted
   separately;
-- **parameter revision**: optimizer updates plus installed shell-adaptation patches;
+- **parameter revision**: optimizer updates plus installed inhibition/pruning
+  patches and installed physical promotion patches;
 - **role revision**: installed label exchanges.
 
 After every task the runner requires
 `global_step == adam_count ==` completed updates,
-`params_revision == global_step + installed patches`,
+`params_revision == global_step + functional_installs + swap_patches` (zero
+physical patches in role-relabel mode),
 `roles_revision == installed label exchanges` and one training pass per epoch. It
 also requires that no dropped columns were recorded, that the saved supports equal
 the committed allocation, that no adaptive or reserve column outside the task's
