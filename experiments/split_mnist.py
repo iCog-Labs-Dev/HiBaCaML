@@ -5,20 +5,14 @@ import argparse
 import ast
 import csv
 import gc
-import hashlib
 import json
-import pickle
 import sys
-from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
 import jax
-import jax.numpy as jnp
 import numpy as np
-from fabricpc.graph_initialization.state_initializer import FeedforwardStateInit
-from scipy.special import logsumexp
 
 sys.path.append(".")
 
@@ -31,20 +25,24 @@ from hibacaml import (
     override,
     prepare_run_root,
 )
-from hibacaml.config import HiBaCaMLConfig
-from hibacaml.control.replay_bank import SelectorBank
-from hibacaml.graph import create_hibacaml_structure
-from hibacaml.training import HiBaCaMLBackpropTrainer, HiBaCaMLPCTrainer
-from hibacaml.training.pc import HiBaCaMLPCInference
 from hibacaml.control.shells import SLOT_SWAP, ROLE_RELABEL
 from hibacaml.training.trainer import adam_count
 from hibacaml.experiment import log_runtime, require_production_runtime
 from hibacaml.control.router import Router, canonical_support
+from hibacaml.control.support import default_nonshared_support
+from hibacaml.data.benchmarks import load_benchmark_arrays
+from hibacaml.data.common import TASK_CLASS_PAIRS
 from hibacaml.data.mnist import (
-    DESKEWED_EXTENDED_TANGENT, SHIFT_ROTATION_TANGENT, ROUTER_HISTORIES, _normalize_images, router_profile,
+    DESKEWED_EXTENDED_TANGENT, SHIFT_ROTATION_TANGENT, ROUTER_HISTORIES, normalize_images, router_profile,
 )
 from hibacaml.reporting.integrity import fingerprint, learning_state_signature, preserve_reporting_state, require
-from hibacaml.training.shared import build_single_support_clamps
+from hibacaml.reporting.class_il import class_il_metrics, cohort_row_ids, make_test_population
+from hibacaml.training.routed import (
+    file_sha256, group_predictions, predict_support, prepare_class_il_tasks, saved_supports,
+    validation_completion, predict_rows, score_transfer_rows,
+    # Public reload API used by analysis scripts and the support-router guide.
+    load_routed_model as load_routed_model, predict_routed as predict_routed,
+)
 from hibacaml.reporting import (
     best_swap_gains,
     build_run_snapshot,
@@ -85,70 +83,6 @@ OVERRIDES = {
 }
 
 
-def _file_sha256(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _saved_supports(state, pool, boundary):
-    snapshots = state.task_support_snapshots
-    require(set(snapshots) == set(range(boundary + 1)), "incomplete support history")
-    prefix = tuple(snapshots[t].nonshared for t in range(boundary + 1))
-    for support in prefix:
-        require(len(support) == pool.topk_nonshared and tuple(sorted(set(support))) == support
-                and all(pool.shared_count <= c < pool.total_columns for c in support), "invalid nonshared support")
-    return prefix
-
-
-def _saved_config(values, template):
-    require(set(values) == {f.name for f in fields(template)}, "incompatible saved configuration")
-    args = {}
-    for name, value in values.items():
-        default = getattr(template, name)
-        if is_dataclass(default):
-            value = _saved_config(value, default)
-        elif isinstance(default, tuple):
-            value = tuple(value)
-        args[name] = value
-    return replace(template, **args)
-
-
-def load_routed_model(run_root, boundary):
-    """Load a trusted Class-IL boundary for frozen prediction, without training data or a selector bank read."""
-    root = Path(run_root)
-    summary = json.loads((root / "run_summary.json").read_text())
-    require(0 <= boundary < len(summary["boundaries"]), "invalid boundary")
-    record = summary["boundaries"][boundary]
-    meta = summary["protocol"]
-    cfg = _saved_config(summary["config"], HiBaCaMLConfig())
-    require(cfg.output_dim == 10 and meta["composer_query"] == "zero" and meta["model_seed"] == cfg.seed
-            and record["boundary"] == boundary, "incompatible Class-IL boundary")
-    model_path = root / record["checkpoint"]["path"]
-    bank_path = root / record["bank"]["path"]
-    digest = _file_sha256(model_path)
-    require(digest == record["checkpoint"]["sha256"] and _file_sha256(bank_path) == record["bank"]["sha256"],
-            "checkpoint or router bank hash mismatch")
-    with model_path.open("rb") as stream:
-        payload = pickle.load(stream)
-    require(payload["experiment_metadata"] == meta and meta["readout"] == "global_ten_way",
-            "checkpoint protocol differs from summary")
-    state = payload["persistent_state"]
-    prefix = tuple(tuple(r["nonshared"]) for r in summary["boundaries"][:boundary + 1])
-    require(payload["task_id"] == boundary and state.global_step == record["global_step"]
-            and _saved_supports(state, cfg.column_pool, boundary) == prefix,
-            "checkpoint support or step mismatch")
-    profile = router_profile(meta["router_mode"], cfg.patch_size, seed=cfg.seed,
-                             centroids_per_support=meta.get("prototypes_per_support", 20))
-    bank = Router.load(bank_path, profile=profile, history=summary["run_id"], supports=prefix, checkpoint_sha256=digest)
-    graph = create_hibacaml_structure(cfg, HiBaCaMLPCInference(eta_infer=cfg.eta_infer, infer_steps=cfg.infer_steps),
-                                      graph_state_initializer=FeedforwardStateInit(), shared_k_connectivity="dense")
-    trainer_cls = {"backprop": HiBaCaMLBackpropTrainer, "pc": HiBaCaMLPCTrainer}[meta.get("learning", "backprop")]
-    trainer = trainer_cls(cfg, graph, payload["params"], opt_state=payload["opt_state"],
-                          persistent_state=state, emit_run_artifacts=False, selector_bank=SelectorBank(root),
-                          experiment_metadata=meta, run_id=summary["run_id"])
-    return trainer, bank
-
-
 def load_reference_router(study_root, *, mode, patch_size, history, supports):
     """Restore a frozen MNIST prefix from its original count/refinement study."""
     profile = router_profile(mode, patch_size)
@@ -180,107 +114,6 @@ def load_reference_router(study_root, *, mode, patch_size, history, supports):
     return Router.from_entries(profile, history, entries)
 
 
-def _predict_support(trainer, images, support, key):
-    """Predict from original normalized pixels and saved certificates with a zero query."""
-    cfg = trainer.cfg
-    mask = trainer.build_support_mask(support)
-    certs = trainer.certificate_controller.certificate_matrix(trainer.persistent_state, mask)
-    zero_query = jnp.zeros(cfg.composer.query_dim, dtype=jnp.float32)
-    # One compiled batch shape even when only one image routes to this support.
-    zeros = jnp.zeros((cfg.batch_size, cfg.output_dim), dtype=jnp.float32)
-    targets = {"y": zeros, "hier_global": zeros,
-               "hier_mid": jnp.zeros((cfg.batch_size, cfg.hierarchy.mid_targets, cfg.output_dim), dtype=jnp.float32)}
-    parts = []
-    for start in range(0, len(images), cfg.batch_size):
-        batch = images[start:start + cfg.batch_size]
-        size = len(batch)
-        if size < cfg.batch_size:
-            batch = np.pad(batch, ((0, cfg.batch_size - size), (0, 0), (0, 0), (0, 0)), mode="edge")
-        clamps = build_single_support_clamps(trainer.structure, {"x": batch}, zero_query, mask,
-                                             certs, include_targets=False)
-        probabilities = trainer._evaluate_prepared_batch(trainer.params, clamps, targets, key)[0]
-        parts.append(np.asarray(probabilities)[:size])
-    result = np.concatenate(parts)
-    if not np.isfinite(result).all():
-        raise ValueError("nonfinite routed prediction")
-    return result
-
-
-def _group_predictions(trainer, images, decision, key, *, known_support=None, known_probs=None):
-    probabilities = np.empty((len(images), trainer.cfg.output_dim), dtype=np.float32)
-    for index, support in enumerate(decision.catalogue):
-        positions = np.flatnonzero(decision.choices == index)
-        if len(positions):
-            probabilities[positions] = (known_probs[positions] if support == known_support else
-                                        _predict_support(trainer, images[positions], support, key))
-    return probabilities
-
-
-def _class_il_output(trainer, bank, raw, key, work=None):
-    """Image-only inference. Scatter the graph output and pre-softmax branch sum into input order."""
-    cfg, graph = trainer.cfg, trainer.structure
-    snapshots = trainer.persistent_state.task_support_snapshots
-    require(bank.history == trainer.run_id and bank.supports == tuple(snapshots[t].nonshared for t in sorted(snapshots))
-            and bank.profile.identity["patch_size"] == list(cfg.patch_size), "router and model history disagree")
-    meta = trainer.experiment_metadata
-    require(bank.profile.identity["mode"] == meta["router_mode"]
-            and bank.profile.centroids_per_support == meta.get("prototypes_per_support", 20)
-            and bank.profile.seed_prefix[0] == cfg.seed, "router profile differs from checkpoint")
-    decision = bank.route(raw)
-    probs = np.empty((len(raw), cfg.output_dim), np.float32)
-    logits = np.empty(probs.shape, np.float64)
-    meta = graph.config["hibacaml"]
-    zero = jnp.zeros(cfg.composer.query_dim, jnp.float32)
-    pc = isinstance(trainer, HiBaCaMLPCTrainer)
-    readout = trainer._programs["routed_readout"] if pc else trainer._run_evaluation_inference
-    for index, support in enumerate(decision.catalogue):
-        rows = np.flatnonzero(decision.choices == index)
-        if not len(rows):
-            continue
-        mask = trainer.build_support_mask(support)
-        certs = trainer.certificate_controller.certificate_matrix(trainer.persistent_state, mask)
-        group_key = jax.random.fold_in(key, index)
-        for chunk, start in enumerate(range(0, len(rows), cfg.batch_size)):
-            ids = rows[start:start + cfg.batch_size]
-            x = _normalize_images(raw[ids])
-            x = np.pad(x, ((0, cfg.batch_size - len(ids)), (0, 0), (0, 0), (0, 0)), mode="edge")
-            clamps = build_single_support_clamps(graph, {"x": x}, zero, mask, certs, include_targets=False)
-            output = readout(trainer.params, clamps, jax.random.fold_in(group_key, chunk))
-            if work is not None:
-                work["test_batches"] += 1
-                work["test_observations"] += len(ids)
-                work["padding_rows"] += cfg.batch_size - len(ids)
-            if pc:
-                probs[ids], logits[ids] = (np.asarray(value)[:len(ids)] for value in output)
-                continue
-            pooled, correction, probability = (np.asarray(output.nodes[name].z_mu)[:len(ids)] for name in
-                (meta["pooled_logits_node"], meta["composer_node"], graph.task_map["y"]))
-            require(pooled.shape == correction.shape == probability.shape == (len(ids), cfg.output_dim),
-                    "unexpected classifier output shape")
-            logits[ids] = pooled.astype(np.float64) + (cfg.composer.scale * correction).astype(np.float32)
-            probs[ids] = probability
-    require(np.isfinite(probs).all() and np.isfinite(logits).all(), "nonfinite routed output")
-    return probs, logits, decision
-
-
-def predict_routed(trainer, router, raw_images, key):
-    """Image-only prediction. Return probabilities in input order and the routing decision."""
-    if trainer.cfg.output_dim == 10:
-        probs, _, decision = _class_il_output(trainer, router, raw_images, key)
-        return probs, decision
-    snapshots = trainer.persistent_state.task_support_snapshots
-    identity = router.profile.identity
-    mode = identity.get("mode")
-    if (tuple(snapshots[t].nonshared for t in sorted(snapshots)) != router.supports
-            or mode not in (DESKEWED_EXTENDED_TANGENT, SHIFT_ROTATION_TANGENT)
-            or identity != router_profile(mode, trainer.cfg.patch_size).identity
-            or (trainer.run_id and trainer.run_id != router.history)):
-        raise ValueError("router bank does not match this model and its saved supports")
-    decision = router.route(raw_images)
-    images = _normalize_images(np.asarray(raw_images))
-    return _group_predictions(trainer, images, decision, key), decision
-
-
 def _macro(rows):
     return {name: float(np.mean([row[name] for row in rows]))
             for name in ("accuracy", "ce", "own_support_rate", "oracle_accuracy", "oracle_ce", "oracle_gap")}
@@ -300,10 +133,10 @@ def _routing_validation(trainer, router, tasks):
         for start in range(0, n, loader.batch_size):
             raw = loader.images[start:min(start + loader.batch_size, n)]
             decision = router.route(raw)
-            images = _normalize_images(raw)
+            images = normalize_images(raw)
             batch_key = jax.random.fold_in(key, start // loader.batch_size)
-            own = _predict_support(trainer, images, supplied, batch_key)
-            chosen = _group_predictions(trainer, images, decision, batch_key,
+            own = predict_support(trainer, images, supplied, batch_key)
+            chosen = group_predictions(trainer, images, decision, batch_key,
                                         known_support=supplied, known_probs=own)
             choices.append(decision.choices)
             routed.append(chosen)
@@ -337,7 +170,7 @@ def _observe_routing(trainer, router, seen, row_digests, checkpoint, run_root):
         raise ValueError(f"invalid saved nonshared support {support}")
     router.acquire(boundary, support, task.train_loader.images, row_digests[boundary])
     bank_path = checkpoint.parent.parent / "router_bank.npz"
-    router.save(bank_path, _file_sha256(checkpoint))
+    router.save(bank_path, file_sha256(checkpoint))
     report = _routing_validation(trainer, router, seen)
     log_progress(f"task={boundary} {router.profile.identity['mode']} validation={report['macro']['accuracy']:.4f} "
                  f"oracle={report['macro']['oracle_accuracy']:.4f}", component="runner")
@@ -435,133 +268,68 @@ def _run_tasks(
     return results
 
 
-class _SealedTest:
-    def __init__(self, loader):
-        self.batch_size = loader.batch_size
-        self.batches = len(loader)
-
-    def __len__(self):
-        return self.batches
-
-    def __iter__(self):
-        raise RuntimeError("class-IL training cannot iterate a pair-specific test loader")
-
-
-def _prepare_class_il_tasks(cfg, tasks):
-    query = np.zeros(cfg.composer.query_dim, np.float32)
-    for task in tasks:
-        for loader in (task.train_loader, task.validation_loader):
-            y = loader.targets
-            require(y.shape[1] == 10 and np.all(y.sum(axis=1) == 1)
-                    and np.isin(y.argmax(axis=1), task.classes).all(), "expected global digit targets")
-    return tuple(replace(task, task_query=query, test_loader=_SealedTest(task.test_loader)) for task in tasks)
-
-
-def _validation_completion(trainer, task):
-    with preserve_reporting_state(trainer):
-        return trainer.evaluate_task(task.task_id, split="validation", refresh_certificates=False)
-
-
-def _test_population():
-    from keras.utils import get_file
-
-    digest = "731c5ac602752760c8e48fbffcf8c3b850d9dc2a2aedcf2cc48468fc17b673d1"
-    path = get_file(fname="mnist.npz", origin="https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz",
-                    file_hash=digest)
-    require(_file_sha256(path) == digest, "unexpected MNIST archive")
-    with np.load(path, allow_pickle=False) as bundle:
-        raw, labels = bundle["x_test"], bundle["y_test"]
-    require(fingerprint(raw) == "82a82f8ead756d5f9c0c45f2d613cf64518fd860bb0b398e921e6db4c20b0788"
-            and fingerprint(labels) == "a508fe80b698ae864a8cbadfeb4b35958ed1c5ba8ebb8fbc2b470a96e5b35843",
-            "unexpected MNIST test rows")
-    return raw, labels, np.random.default_rng(0).permutation(len(labels))
-
-
 def _evaluate_class_il(trainer, bank, boundary, population, *, work=None):
-    raw, labels, order = population
-    seen = labels // 2 <= boundary
-    ids = order[seen[order]]
-    require(np.array_equal(np.sort(ids), np.flatnonzero(seen)), "missing or duplicate held-out rows")
-    key = jax.random.fold_in(jax.random.PRNGKey(0), boundary)
-    parts = []
-    catalogue = tuple(sorted(bank.supports))
-    for batch, start in enumerate(range(0, len(ids), trainer.cfg.batch_size)):
-        mixed = raw[ids[start:start + trainer.cfg.batch_size]]
-        probs, logits, decision = _class_il_output(trainer, bank, mixed, jax.random.fold_in(key, batch), work)
-        require(decision.catalogue == catalogue, "wrong support axis")
-        parts.append((decision.choices, decision.margins, logits, probs.argmax(axis=1).astype(np.int8)))
-    choices, margins, logits, predicted = map(np.concatenate, zip(*parts))
-    return dict(original_row=ids, label=labels[ids], catalogue=np.asarray(catalogue),
-                catalogue_owner=np.asarray([bank.supports.index(s) for s in catalogue]),
-                choice=choices, margin=margins, logits=logits, prediction=predicted)
+    _, labels, order = population
+    ids = cohort_row_ids(order, labels // 2 <= boundary)
+    return predict_rows(trainer, bank, population, ids, boundary, work)
 
 
-def _class_il_metrics(arrays, previous):
-    """Score mixed outputs. Previous entries contain the earlier acquisition and peak accuracies."""
-    labels, logits, pred = (arrays[name] for name in ("label", "logits", "prediction"))
-    own = arrays["catalogue_owner"][arrays["choice"]] == labels // 2
-    correct = pred == labels
-    loss = logsumexp(logits, axis=1) - logits[np.arange(len(labels)), labels]
-
-    def group(mask):
-        hits, misses = mask & own, mask & ~own
-        return dict(examples=int(mask.sum()), correct=int(correct[mask].sum()), accuracy=float(correct[mask].mean()),
-                    nll=float(loss[mask].mean()), own_support_rate=float(own[mask].mean()),
-                    own_rows=int(hits.sum()), other_rows=int(misses.sum()),
-                    accuracy_on_own=float(correct[hits].mean()) if hits.any() else None,
-                    accuracy_on_other=float(correct[misses].mean()) if misses.any() else None)
-
-    micro = group(np.ones(len(labels), bool))
-    pairs = []
-    for j in range(len(previous) + 1):
-        mask = labels // 2 == j
-        require(mask.any(), "missing test pair", pair=j)
-        pair = group(mask)
-        history = [r["pairs"][j] for r in previous[j:]] + [pair]
-        pair.update(acquisition_accuracy=history[0]["accuracy"], acquisition_nll=history[0]["nll"],
-                    accuracy_change_pp=100 * (pair["accuracy"] - history[0]["accuracy"]),
-                    forgetting_pp=100 * (max(r["accuracy"] for r in history) - pair["accuracy"]),
-                    nll_change=pair["nll"] - history[0]["nll"])
-        pairs.append(pair)
-    row = dict(boundary=len(previous), **micro, macro_accuracy=float(np.mean([p["accuracy"] for p in pairs])),
-               macro_nll=float(np.mean([p["nll"] for p in pairs])), acquisition_accuracy=pairs[-1]["accuracy"],
-               acquisition_nll=pairs[-1]["nll"])
-    for field in ("forgetting_pp", "accuracy_change_pp", "nll_change"):
-        row["mean_old_" + field] = float(np.mean([p[field] for p in pairs[:-1]])) if previous else None
-    return row, pairs
+def _transfer_score(trainer, population, group, *, support=None, bank=None, work=None):
+    _, labels, order = population
+    ids = cohort_row_ids(order, labels // 2 == group)
+    return score_transfer_rows(trainer, population, ids, group, support=support, bank=bank, work=work)
 
 
-def _run_class_il(trainer, tasks, router, digests, root, runtime):
+def _run_class_il(trainer, tasks, router, digests, root, runtime, population):
     state = trainer.persistent_state
+    protocol = trainer.experiment_metadata
+    benchmark = protocol["initial_support_policy"] == "fixed_initial"
     records, rows = [], []
-    summary = dict(status="running", run_id=trainer.run_id, protocol=trainer.experiment_metadata,
+    summary = dict(status="running", run_id=trainer.run_id, protocol=protocol,
                    config=trainer.cfg.to_dict(), runtime=runtime, boundaries=records, row_digests=digests,
-                   work={}, accuracy_matrix=[], nll_matrix=[])
+                   work={}, accuracy_matrix=[], nll_matrix=[], last_trained_boundary=None,
+                   last_evaluated_boundary=None)
 
     inference_work = dict(test_batches=0, test_observations=0, padding_rows=0)
+    transfer_work = inference_work.copy()
+    transfer = {}
+    if benchmark:
+        summary["forward_transfer"] = transfer
+    previous_arrays = None
+    used_columns = set()
+    reuse_count = 0
 
     def work_counts():
         return dict(main_updates=state.global_step, adam_count=adam_count(trainer.opt_state),
                     teacher_rollout_updates=sum(int(v.get("rollout_update_invocations", 0))
                                                 for v in state.timing_summaries.values()),
-                    **inference_work)
+                    **inference_work, **({"forward_transfer": dict(transfer_work)} if benchmark else {}))
 
     try:
         require(not len(trainer.selector_bank) and state.global_step == adam_count(trainer.opt_state) == 0,
                 "expected fresh teacher and optimizer")
-        population = _test_population()
+        if benchmark:
+            initial = default_nonshared_support(trainer.cfg)
+            before = learning_state_signature(trainer)
+            with preserve_reporting_state(trainer):
+                for j in range(1, len(tasks)):
+                    transfer[j] = dict(initial=_transfer_score(trainer, population, j, support=initial,
+                                                              work=transfer_work))
+            require(learning_state_signature(trainer) == before, "initial transfer scoring changed learning state")
+            trainer.exact_search.install_fixed_initial()
         expected_updates = 0
         for task in tasks:
             t = task.task_id
             summary["active_boundary"] = t
             log_progress(f"task={t} train start", component="runner")
-            trainer.train_task(task, completion_reporter=_validation_completion)
+            trainer.train_task(task, completion_reporter=validation_completion)
             expected_updates += len(task.train_loader) * trainer.cfg.epochs_per_task
             require(state.global_step == adam_count(trainer.opt_state) == expected_updates, "optimizer count mismatch")
+            summary["last_trained_boundary"] = t
             folder = root / f"task_{t}"
             checkpoint = save_checkpoint(trainer, t, root=folder / "checkpoints")
-            digest = _file_sha256(checkpoint)
-            prefix = _saved_supports(state, trainer.cfg.column_pool, t)
+            digest = file_sha256(checkpoint)
+            prefix = saved_supports(state, trainer.cfg.column_pool, t)
             support = prefix[-1]
             require(router.supports == prefix[:-1], "earlier support changed")
             if support in router.supports:
@@ -571,7 +339,8 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime):
             before = learning_state_signature(trainer)
             queries = fingerprint(trainer._task_queries)
             prior = router.entry_digest()
-            router.acquire(t, support, task.train_loader.images, digests[t])
+            provenance = {key: digests[t][key] for key in ("fit_rows_sha256", "validation_rows_sha256")}
+            router.acquire(t, support, task.train_loader.images, provenance)
             require(prior == router.entry_digest(prefix[:-1]), "earlier prototypes changed")
             bank_path = folder / f"router_bank_{router.profile.identity['mode']}.npz"
             router.save(bank_path, digest)
@@ -581,33 +350,47 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime):
             require(entries == restored.entry_digest(), "saved bank differs from live bank")
             with preserve_reporting_state(trainer):
                 arrays = _evaluate_class_il(trainer, router, t, population, work=inference_work)
+                if benchmark and t + 1 < len(tasks):
+                    term = transfer[t + 1]
+                    pre = _transfer_score(trainer, population, t + 1, bank=router, work=transfer_work)
+                    require(pre["examples"] == term["initial"]["examples"], "forward-transfer population mismatch")
+                    term.update(before_training=pre, difference_pp=100 * (pre["accuracy"] - term["initial"]["accuracy"]))
             require(learning_state_signature(trainer) == before and fingerprint(trainer._task_queries) == queries
                     and router.entry_digest() == entries, "boundary observation changed learning state")
-            row, pairs = _class_il_metrics(arrays, records)
+            row, pairs = class_il_metrics(arrays, records, previous_arrays=previous_arrays)
+            previous_arrays = {k: arrays[k] for k in ("original_row", "label", "prediction")}
+            reused = sorted(used_columns.intersection(support))
+            used_columns.update(support)
+            reuse_count += len(reused)
+            row.update(learned_classes=2 * (t + 1), reused_assignments=reuse_count)
+            if benchmark:
+                terms = [transfer[j]["difference_pp"] for j in range(1, t + 1)]
+                row["forward_transfer_pp"] = float(np.mean(terms)) if terms else None
             require(inference_work["test_observations"] == row["examples"] + sum(r["examples"] for r in rows),
                     "model observation count differs from held-out coverage")
-            if len(tasks) == 5:
-                require(row["examples"] == (2115, 4157, 6031, 8017, 10000)[t], "test coverage mismatch")
             path = folder / "test_predictions.npz"
             np.savez_compressed(path, **arrays)
             records.append(dict(boundary=t, global_step=state.global_step, nonshared=support, phi=trainer.current_phi,
+                                reused_nonshared=reused, learned_classes=row["learned_classes"],
+                                selection_policy="fixed_initial" if benchmark and t == 0 else "teacher",
+                                teacher_rollout_updates=int(state.timing_summaries.get(t, {}).get("rollout_update_invocations", 0)),
                                 params_revision=state.params_revision, roles_revision=state.roles_revision,
                                 teacher_boundary_support=state.boundary_support[t], pairs=pairs,
                                 checkpoint=dict(path=str(checkpoint.relative_to(root)), sha256=digest),
-                                bank=dict(path=str(bank_path.relative_to(root)), sha256=_file_sha256(bank_path),
+                                bank=dict(path=str(bank_path.relative_to(root)), sha256=file_sha256(bank_path),
                                           entry=router.fit_record(support)), predictions=str(path.relative_to(root)),
                                 test_row_ids_sha256=fingerprint(arrays["original_row"]), learning_state_sha256=before))
             rows.append(row)
             summary["accuracy_matrix"].append([p["accuracy"] for p in pairs])
             summary["nll_matrix"].append([p["nll"] for p in pairs])
-            summary.update(work=work_counts(), final=row)
+            summary.update(work=work_counts(), final=row, last_evaluated_boundary=t)
             if t == len(tasks) - 1:
                 confusion = np.zeros((10, 10), dtype=np.int64)
                 np.add.at(confusion, (arrays["label"], arrays["prediction"]), 1)
                 require(confusion.sum() == row["examples"] and confusion.trace() == row["correct"], "invalid confusion")
-                summary.update(status="complete" if len(tasks) == 5 else "prefix_complete", final_confusion=confusion,
-                               final_recall_by_digit=[float(confusion[d, d] / v) if v else None
-                                                      for d, v in enumerate(confusion.sum(axis=1))],
+                recall = [float(confusion[d, d] / v) if v else None for d, v in enumerate(confusion.sum(axis=1))]
+                summary.update(status="complete" if len(tasks) == len(TASK_CLASS_PAIRS) else "prefix_complete",
+                               final_confusion=confusion, final_recall_by_class=recall, final_recall_by_digit=recall,
                                headline=dict(examples=row["examples"], correct=row["correct"],
                                              micro_accuracy=row["accuracy"], micro_nll=row["nll"]),
                                sequence_macro={k: float(np.mean([r["macro_" + k] for r in rows[1:]])) if t else None
@@ -621,7 +404,7 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime):
             boundary = summary.get("active_boundary", max(0, len(records) - 1))
             summary.update(status="incomplete", active_boundary=boundary, error=f"{type(exc).__name__}: {exc}",
                            work=work_counts())
-            if "rollout_update_invocations" not in state.timing_summaries.get(boundary, {}):
+            if not (benchmark and boundary == 0) and "rollout_update_invocations" not in state.timing_summaries.get(boundary, {}):
                 summary["partial_teacher_work_unknown"] = True
             write_run_records(root, summary, rows)
         except Exception:
@@ -642,29 +425,41 @@ def run_experiment(
 ):
     protocol = "taskIL" if cfg.task_local_heads else "classIL"
     runtime = log_runtime()
-    run_id = f"SMNIST_{protocol}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    benchmark = not cfg.task_local_heads and learning == "backprop"
+    seed_suffix = f"_seed{cfg.seed}" if benchmark else ""
+    run_id = f"SMNIST_{protocol}{seed_suffix}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     router = None
     if ROUTER_MODE is not None and (not cfg.task_local_heads or learning == "backprop"):
         profile = router_profile(ROUTER_MODE, cfg.patch_size, seed=cfg.seed, centroids_per_support=PROTOTYPES_PER_SUPPORT)
         router = Router(profile, run_id)
     row_digests = {} if router is not None else None
-    tasks = build_split_mnist_tasks(cfg, limit=tasks_limit, validation_fraction=validation_fraction,
-                                    row_digests=row_digests)
-    if not cfg.task_local_heads:
-        tasks = _prepare_class_il_tasks(cfg, tasks)
+    task_args = dict(limit=tasks_limit, validation_fraction=validation_fraction, row_digests=row_digests)
+    meta = {"validation_fraction": validation_fraction}
+    if cfg.task_local_heads:
+        tasks = build_split_mnist_tasks(cfg, **task_args)
+    else:
+        arrays = load_benchmark_arrays("mnist")
+        population = make_test_population(*arrays[2:])
+        tasks = build_split_mnist_tasks(cfg, arrays=arrays, zero_query=True, **task_args)
+        tasks = prepare_class_il_tasks(cfg, tasks)
+        meta.update(protocol="split_mnist_end_to_end_class_il_v1", learning=learning, dataset="mnist", schedule="pairs",
+                    class_groups=[list(pair) for pair in TASK_CLASS_PAIRS], output_dim=cfg.output_dim,
+                    data_sha256={key: fingerprint(array) for key, array in
+                                 zip(("train_images", "train_labels", "test_images", "test_labels"), arrays)},
+                    initial_support_policy="fixed_initial" if benchmark else "teacher",
+                    training_support="teacher", test_support="image_only", composer_query="zero",
+                    readout="global_ten_way", model_seed=cfg.seed, evaluation_seed=0, router_mode=ROUTER_MODE,
+                    prototypes_per_support=PROTOTYPES_PER_SUPPORT, shell_edit_mode=SHELL_EDIT_MODE)
+        if benchmark:
+            meta["forward_transfer_baseline"] = dict(state="initial", nonshared=list(default_nonshared_support(cfg)))
+        del arrays
     log_progress(f"loaded {len(tasks)} Split-MNIST tasks", component="runner")
     cfg, run_output_root = prepare_run_root(cfg, run_id)
-    meta = {"validation_fraction": validation_fraction}
-    if not cfg.task_local_heads:
-        meta.update(protocol="split_mnist_end_to_end_class_il_v1", learning=learning,
-                    training_support="teacher", test_support="image_only", composer_query="zero",
-                    readout="global_ten_way", model_seed=cfg.seed, evaluation_seed=0,
-                    router_mode=ROUTER_MODE, prototypes_per_support=PROTOTYPES_PER_SUPPORT, shell_edit_mode=SHELL_EDIT_MODE)
     _, trainer = build_trainer(cfg, tasks, learning, run_id=run_id, experiment_metadata=meta)
     if SHELL_EDIT_MODE == ROLE_RELABEL:
         trainer.enable_shell_relabelling()
     if not cfg.task_local_heads:
-        results = _run_class_il(trainer, tasks, router, row_digests, run_output_root, runtime)
+        results = _run_class_il(trainer, tasks, router, row_digests, run_output_root, runtime, population)
         return dict(cfg=cfg, results=results, run_id=run_id, run_output_root=run_output_root,
                     summary_path=run_output_root / "run_summary.json", table_path=run_output_root / "task_summary.csv")
 
@@ -692,7 +487,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    cfg = override(make_hibacaml_config(), **{**OVERRIDES, "seed": args.seed, "task_local_heads": PROTOCOL == "task_il"})
+    settings = dict(OVERRIDES, seed=args.seed, task_local_heads=PROTOCOL == "task_il",
+                    num_tasks=len(TASK_CLASS_PAIRS), global_classes=10)
+    cfg = override(make_hibacaml_config(), **settings)
     if not cfg.task_local_heads:
         require_production_runtime()
     return run_experiment(cfg, learning=LEARNING)
