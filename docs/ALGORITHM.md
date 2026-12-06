@@ -7,7 +7,7 @@ deviates from the papers. The original HiBaCaML paper is
 Companion documents:
 
 - [CODE_STRUCTURE.md](CODE_STRUCTURE.md): every module and how a run flows through them.
-- [EXPERIMENTS.md](EXPERIMENTS.md): the four experiment runners, their configurations,
+- [EXPERIMENTS.md](EXPERIMENTS.md): the experiment runners, their configurations,
   how to run them, and reference results.
 - [COLUMN_REUSE_AND_SHELL_ADAPTATION.md](COLUMN_REUSE_AND_SHELL_ADAPTATION.md): the
   support and shell controllers used by the Split-CIFAR-10 runner.
@@ -33,12 +33,13 @@ The codebase implements this as a FabricPC/JAX graph with:
 - for CIFAR-10, a convolutional stem in front of the columns; Split-CIFAR-10 adds
   two audited controllers: restricted column reuse at task boundaries and shell adaptation
   during training (section 3);
-- four experiment runners: Split-MNIST, Full-MNIST, Full-CIFAR-10 and
+- four base experiment runners: Split-MNIST, Full-MNIST, Full-CIFAR-10 and
   Split-CIFAR-10.
 
-Split-MNIST first enumerates adaptive-only supports and can admit additional
-candidates through reserve recruitment. Precision-like parameters and
-certificates summarize internal state. All four runners default to
+The backprop Class-IL benchmark fixes the first nonshared tuple at (2, 3, 4).
+At searched boundaries Split-MNIST enumerates adaptive-only supports and can
+admit additional candidates through reserve recruitment. Precision-like parameters and
+certificates summarize internal state. All runners default to
 backpropagation. Both MNIST runners also support predictive coding.
 The training teacher and image-only inference router have
 separate banks and decision rules. [Support router guide](SUPPORT_ROUTER.md)
@@ -711,7 +712,7 @@ edits.
   depth nodes, and `l_micro`, with implementation-specific lateral wiring.
 - Internal Bayesian state is a precision/certificate approximation rather than
   full posterior inference.
-- All four runners default to backpropagation. Both MNIST runners also provide
+- All runners default to backpropagation. Both MNIST runners also provide
   the predictive-coding learner.
 - The composer operates over pooled column features rather than directly
   exposing a final per-token attention output.
@@ -757,8 +758,13 @@ params = initialize_params(structure, seed)
 trainer = HiBaCaMLBackpropTrainer(cfg, structure, params, tasks)
 router = empty bank for the selected MNIST routing profile
 
+fixed = (2, 3, 4)  # nonshared columns, with shared columns 0 and 1 also active
+for each future task j = T1 through T4:
+    initial_accuracy[j] = test accuracy of the untrained model on j using fixed and a zero query
+trainer.exact_search.install_fixed_initial()  # install fixed and cfg.phi, score validation once, record zero rollouts
+
 for task in tasks:
-    if task has no current support:
+    if task has no current support:  # T1 onward
         bundle = boundary audit data
         support_rows = score all adaptive supports
         maybe add reserve-recruitment supports
@@ -781,6 +787,9 @@ for task in tasks:
     for each mixed batch of seen test images:
         route raw images, group by selected support, predict from original normalized images
         restore row order and score the ten-way predictions against global digit labels
+    if there is a next task j:
+        pre_accuracy[j] = routed test accuracy on the same rows of j using the current model and bank
+        record forward transfer for j as 100 * (pre_accuracy[j] - initial_accuracy[j]) percentage points
     verify observation preserved learning state, then write predictions and summary
 ```
 

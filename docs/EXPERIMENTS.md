@@ -1,6 +1,6 @@
 # HiBaCaML: Experiments
 
-This document describes the four experiment runners in `experiments/`: the data each
+This document describes the experiment runners in `experiments/`: the data each
 uses, its configuration, how to run it, what it writes, and a reference result. The
 method is explained in [ALGORITHM.md](ALGORITHM.md), the modules in
 [CODE_STRUCTURE.md](CODE_STRUCTURE.md), and the Split-CIFAR-10 controllers in
@@ -8,25 +8,28 @@ method is explained in [ALGORITHM.md](ALGORITHM.md), the modules in
 
 | Runner | Protocol | Columns active | Controller | Command (from the repository root) |
 |---|---|---|---|---|
-| `experiments/split_mnist.py` | Split-MNIST: five sequential pairs, ten-way Class-IL by default | 2 shared + 3 per task | Teacher-selected training supports and image-routed Class-IL testing | `python -m experiments.split_mnist --seed 0` |
+| `experiments/split_mnist.py` | Split-MNIST: five sequential pairs, ten-way Class-IL by default | 2 shared + 3 per task | Fixed T0, teacher-selected later supports and image-routed Class-IL testing | `python -m experiments.split_mnist --seed 0` |
+| `experiments/split_mnist_variants.py` | Five consecutive pairs of Fashion-MNIST, KMNIST or Kannada-MNIST | 2 shared + 3 per task | Fixed T0, then teacher | `python -m experiments.split_mnist_variants --seed 0` |
+| `experiments/split_emnist.py` | EMNIST Letters, five groups or thirteen pairs, 26 outputs | 2 shared + 3 per task | Fixed T0, then teacher | `python -m experiments.split_emnist --seed 0` |
 | `experiments/mnist.py` | Full-MNIST: one ten-class task | 2 shared + 15 (all adaptive) | None (fixed support) | `python -m experiments.mnist` |
 | `experiments/cifar.py` | Full-CIFAR-10: one ten-class task | 4 shared + 5 (all adaptive) | None (fixed support) | `python -m experiments.cifar --seed 0` |
 | `experiments/split_cifar.py` | Split-CIFAR-10: 5 binary tasks in sequence | 3 shared + 4 per task | Restricted column reuse and audited shell adaptation | `python -m experiments.split_cifar --seed 0` |
 
-Install the dependencies with `pip install -r requirements.txt`. Split-MNIST and both CIFAR runners accept one experiment flag, `--seed` (default 0). Full-MNIST takes its settings from the file. Split-MNIST Class-IL and both CIFAR entry points require a GPU with JIT enabled. An exclusive UTC-timestamped directory under `runs/` holds each run’s results. Experiment settings live at the top of the corresponding runner.
+Install the dependencies with `pip install -r requirements.txt`. The continual benchmark runners and both CIFAR runners accept one experiment flag, `--seed` (default 0). Full-MNIST takes its settings from the file. All Class-IL and both CIFAR entry points require a GPU with JIT enabled. An exclusive UTC-timestamped directory under `runs/` holds each run’s results. Experiment settings live at the top of the corresponding runner.
 
 ## 1. Data and Tasks
 
-### 1.1 Sequential class pairs
+### 1.1 Sequential class groups
 
-Both split protocols use the same five class pairs, `TASK_CLASS_PAIRS` in
-`hibacaml/data/common.py`:
+Split-MNIST, its three ten-class variants and Split-CIFAR-10 use five consecutive class pairs in this order.
 
 ```text
 (0, 1), (2, 3), (4, 5), (6, 7), (8, 9)
 ```
 
-Each task's official training examples are split by a seed-controlled stratified
+EMNIST Letters covers A–Z in either five groups of 5, 5, 5, 5 and 6 letters or thirteen consecutive pairs. Both schedules use a 26-way readout from T0. [Letters schedules and matched checkpoints](#31-multi-dataset-backprop-benchmark)
+
+The official training examples are split by a seed-controlled stratified
 draw (`validation_fraction = 0.10`) into a *fit* split for parameter updates and a
 *validation* split for scoring support choices and audited edits. Split-MNIST’s
 per-batch shell edits observe the fit batch. The official test split is reserved for
@@ -34,13 +37,13 @@ reporting. `Task.loader(split)` returns the requested split and raises if it is 
 
 For each task:
 
-- labels are filtered to the task's two classes;
+- labels are filtered to the classes in the scheduled group;
 - task-local targets map the first class to index 0 and the second to index 1
   when `task_local_heads` is true;
 - hierarchy targets are computed per batch;
 - `TaskLoader` provides deterministic iteration with optional shuffling,
   augmentation and batch limits;
-- the task builder supplies a one-hot query. Split-MNIST Class-IL replaces it with zeros before trainer registration.
+- Class-IL supplies a zero composer query when constructing the task. Task-IL uses the task’s one-hot query.
 
 Both Task-IL runners use a single two-output readout. The task’s digit or object pair
 determines the mapping to outputs 0 and 1. Split-MNIST Class-IL uses global digit
@@ -48,9 +51,10 @@ targets and a single ten-output readout from the first pair onward.
 
 ### 1.2 MNIST
 
-`hibacaml/data/mnist.py` defaults `KERAS_BACKEND` to `jax` when unset, loads MNIST through
-`keras.datasets.mnist.load_data()`, and exposes `build_split_mnist_tasks` and
-`build_full_mnist_task`. Images stay uint8 until batching; each batch is normalized
+Full-MNIST and Split-MNIST Task-IL load MNIST through `keras.datasets.mnist.load_data()`.
+Split-MNIST Class-IL calls `load_benchmark_arrays("mnist")` once and passes the verified
+arrays to task construction and mixed test evaluation. Both loaders default an unset
+`KERAS_BACKEND` to `jax`. Images stay uint8 until batching. Each batch is normalized
 by the MNIST mean/std and reshaped to `28 x 28 x 1`. Split-MNIST uses split seed
 `cfg.seed + task_id`. MNIST loaders reuse one fixed shuffle order on every pass.
 
@@ -98,7 +102,7 @@ from those tokens. On CIFAR the upstream convolutional stem is shared and traina
 
 ## 2. Training and Evaluation Procedure
 
-All four runners default to backpropagation. `hibacaml.experiment.build_trainer`
+All runners default to backpropagation. `hibacaml.experiment.build_trainer`
 builds the graph with `FeedforwardStateInit` and initializes its parameters from
 `cfg.seed`. Backprop differentiates the training objective end to end.
 
@@ -107,7 +111,7 @@ builds the graph with `FeedforwardStateInit` and initializes its parameters from
 For each task, `trainer.train_task(task)`:
 
 1. selects a support at the task boundary if no support is set: Split-MNIST
-   searches for one, Full-MNIST and Full-CIFAR-10 take the default support, and
+   searches from T1 in the backprop Class-IL benchmark, Full-MNIST and Full-CIFAR-10 take the default support, and
    Split-CIFAR-10 sets the support beforehand;
 2. runs the compiled learner update on each training batch;
 3. masks inactive-column gradients inside that update using the dynamic support,
@@ -138,7 +142,7 @@ composer reporting, certificate refresh, local maintenance.
 
 ### 2.2 Optional predictive coding
 
-Set `LEARNING = "pc"` in either MNIST runner to use predictive coding (PC).
+Set `LEARNING = "pc"` in the ordinary full or split MNIST runner to use predictive coding (PC).
 For ten-way Split-MNIST with D20, keep the other Class-IL defaults and run
 `python -m experiments.split_mnist --seed 0`. During training, the class and hierarchy targets
 are held fixed while hidden states settle. The learner then updates weights using
@@ -151,8 +155,8 @@ targets withheld. [Learner implementation](CODE_STRUCTURE.md#14-training)
 Evaluation clamps the image, support mask, query and certificates. The trainer scores
 predictions afterward using the class and hierarchy targets. The global hierarchy
 target is the class target. The default mid-level targets also depend on the image’s
-quadrant magnitudes. The routed Class-IL evaluator scores the ten-way digit output
-directly.
+quadrant magnitudes. The routed Class-IL evaluator scores all ten global outputs
+on MNIST and its ten-class variants and all 26 on EMNIST Letters.
 
 The trainer reports fit, validation or test metrics according to the caller. Reporting
 passes keep certificates fixed. Ordinary trainer evaluation advances the RNG once per
@@ -180,7 +184,7 @@ over **earlier tasks only**, for both validation and test.
 
 ## 3. Split-MNIST
 
-The default is `PROTOCOL = "class_il"`, `LEARNING = "backprop"`, a deskewed extended-tangent router with 20 prototypes per support, and `SHELL_EDIT_MODE = SLOT_SWAP`. The teacher chooses training supports. The router selects the support from the image at test time. Set `PROTOCOL = "task_il"` for the two-output protocol, which supports both backprop and PC. Both profiles activate two shared and three nonshared columns. Set `SHELL_EDIT_MODE = ROLE_RELABEL` to exchange logical tier labels during shell editing. [Support router](SUPPORT_ROUTER.md)
+The default is `PROTOCOL = "class_il"`, `LEARNING = "backprop"`, a deskewed extended-tangent router with 20 prototypes per support, and `SHELL_EDIT_MODE = SLOT_SWAP`. At T0 the backprop Class-IL benchmark installs nonshared columns (2, 3, 4) with default phi. It scores that choice once on current validation and stores it in the selector bank. T1 and later run the ordinary teacher. PC and Task-IL retain their searched first boundary. The router selects the support from the image at test time. Set `PROTOCOL = "task_il"` for the two-output protocol, which supports both backprop and PC. Both profiles activate two shared and three nonshared columns. Set `SHELL_EDIT_MODE = ROLE_RELABEL` to exchange logical tier labels during shell editing. [Support router](SUPPORT_ROUTER.md)
 
 **Configuration.** The `default` preset (`HiBaCaMLConfig` and its nested configs)
 plus the runner's `OVERRIDES`:
@@ -207,11 +211,36 @@ plus the runner's `OVERRIDES`:
 
 Run `python -m experiments.split_mnist --seed 0`. The default five-task schedule makes 275 main optimizer updates. The summary counts the teacher’s discarded rollout updates separately.
 
-**Class-IL.** After each task, the runner saves the trained checkpoint, fits the router on that task’s ordered fit images, and evaluates all seen test pairs in a fixed mixed order. It makes 30,320 image–boundary predictions across the five tasks, including all 10,000 test images at T4. Accuracy uses the graph’s predicted digit. Ten-way negative log-likelihood (NLL) uses the pooled-plus-composer logits. Boundary summaries include image-weighted and equal-pair metrics. The sequence measure averages the equal-pair results over T1–T4.
+**Class-IL.** After each task, the runner saves the trained checkpoint, fits the router on that task’s ordered fit images, and evaluates all seen test pairs in a fixed mixed order. It makes 30,320 seen-task predictions across the five boundaries, including all 10,000 test images at T4. Accuracy uses the graph’s predicted digit. Backprop computes ten-way negative log-likelihood (NLL) from the pooled logits plus the scaled composer correction. PC uses the pre-softmax scores consumed by the head in its final target-free settling step, or the initialized head scores when settling has zero steps. Boundary summaries include image-weighted and equal-pair metrics. The sequence measure averages the equal-pair results over T1–T4.
 
-`runs/SMNIST_classIL_<UTC>/` contains `run_summary.json`, `task_summary.csv` and the trainer’s records. Each `task_<t>/` contains `checkpoints/hibacaml_checkpoint.pkl`, the matching `router_bank_<mode>.npz` and `test_predictions.npz`. The prediction file preserves original test row IDs, labels, support catalogue and owners, routing choices, margins, logits and predicted digits. If a whole nonshared tuple repeats, the runner retains the checkpoint and records an incomplete run.
+Backprop writes to `runs/SMNIST_classIL_seed<N>_<UTC>/` and measures forward transfer separately. PC writes to `runs/SMNIST_classIL_<UTC>/`. Both record the seed and learner in `run_summary.json` and write `task_summary.csv` and the trainer’s records. Each `task_<t>/` contains `checkpoints/hibacaml_checkpoint.pkl`, the matching `router_bank_<mode>.npz` and `test_predictions.npz`. The prediction file preserves original test row IDs, labels, support catalogue and owners, routing choices, margins, logits and predicted digits. If a whole nonshared tuple repeats, the runner retains the checkpoint and records an incomplete run.
 
 **Task-IL.** `runs/SMNIST_taskIL_<UTC>/` contains the saved-support test matrix, per-task exports and checkpoints, final bundle and plots. Under backprop, an enabled router also writes `task_<t>/router_bank.npz` and reports routed versus supplied-support validation results using a zero query in both conditions.
+
+### 3.1 Multi-dataset backprop benchmark
+
+Each experiment file defines its own model overrides, router settings and boundary loop.
+Change the settings in the file you launch. Checkpoint reload and metric definitions
+are shared so results can be compared across experiments.
+
+Set `DATASET` in `experiments/split_mnist_variants.py` to `fashion_mnist` (default), `kmnist` or `kannada_mnist`. Set `SCHEDULE` in `experiments/split_emnist.py` to `five_groups` (default) or `thirteen_pairs`. Use the commands in the opening table with the desired seed. Each invocation trains one fresh 20-column model with physical slot swaps and D20. The ordinary MNIST histories that searched T0 remain historical comparisons.
+
+The data loader uses the Keras cache. One load supplies fit, validation and the reporting population in official row order. Fashion uses the Keras loader; KMNIST fetches the corrected NumPy archives from CODH, with a revision-pinned mirror of the same bytes for download failures; Kannada selects the main split in the versioned ZIP. EMNIST reads the four Letters IDX streams from the NIST binary archive, transposes the images once and converts labels to 0–25. The benchmark keeps the original MNIST normalization and applies deskew only on the router path. [Fashion-MNIST](https://keras.io/api/datasets/fashion_mnist/) · [KMNIST](https://github.com/rois-codh/kmnist) · [Kannada release](https://zenodo.org/records/3359691) · [EMNIST](https://www.nist.gov/itl/products-and-services/emnist-dataset)
+
+The ten-class variants follow the original consecutive pairs and stratified 10% validation split. EMNIST partitions each letter before forming tasks, using the run seed and letter ID. The same seed therefore gives the same per-letter fit, validation and test rows in both schedules. Five groups cover A–E, F–J, K–O, P–T and U–Z. Thirteen pairs cover A/B through Y/Z. The full 26-class head competes from the first task. Compare T1/T3/T4 of the five-group schedule with T4/T9/T12 of the paired schedule on identical populations of 8,000, 16,000 and 20,800 test rows. Their boundary records include per-letter recall, with unseen letters left empty.
+
+| Complete run | Main updates | Seen-task observations | Forward-transfer observations |
+|---|---:|---:|---:|
+| MNIST | 275 | 30,320 | 15,770 |
+| Fashion, KMNIST, Kannada | 275 | 30,000 | 16,000 |
+| EMNIST five groups | 570 | 60,800 | 33,600 |
+| EMNIST thirteen pairs | 585 | 145,600 | 38,400 |
+
+The 60 GPU runs on December 4–5, 2026 used JAX and jaxlib 0.10.1. The repository currently pins both packages to 0.11.0. [Dependency versions](../requirements.txt)
+
+The summary identifies the dataset, canonical array fingerprints, ordered class groups, fit and validation row digests, and the fully evaluated horizon. Boundary records give installed supports, reused column IDs and learned-class count. An individual column may serve several tasks. Repeating a whole tuple ends the run with its terminal checkpoint and earlier completed banks available.
+
+Accuracy and NLL use all global classes. The task macro gives each seen group equal weight, including the six-letter final group in five-group EMNIST. Backward transfer is the signed difference from acquisition, averaged over old groups. Forgetting uses each old group’s best previous accuracy and reports both mean and worst drop. To measure forward transfer, the initial model scores each future group on the fixed T0 support. The preceding checkpoint scores the same rows through its existing D20 bank just before the group is acquired. The summary stores correct counts, population sizes and the difference in percentage points, with inference work counted separately. Neither observation updates training. At each boundary, the newest-class capture rate counts previously correct old images now predicted as a class of the latest task, divided by all previously correct old images matched by original row ID.
 
 ## 4. Full-MNIST
 
@@ -387,7 +416,7 @@ across training seeds.
 
 | Runner | Result |
 |---|---|
-| Split-MNIST Class-IL (Dec 1, backprop, D20, physical swaps) | 9,600/10,000 correct, test NLL 0.296983, sequence macro accuracy 97.3109% |
+| Split-MNIST Class-IL (Dec 1, searched T0, backprop, D20, physical swaps) | 9,600/10,000 correct, test NLL 0.296983, sequence macro accuracy 97.3109% |
 | Split-MNIST Task-IL (Nov 14, backprop) | Final mean test accuracy 98.37%, peak-to-current forgetting averaged over all five tasks 0.67 pp |
 | Full-MNIST (backprop, bank 17) | Test accuracy 97.40% (cross-entropy 0.082), validation accuracy 97.37% |
 | Full-CIFAR-10 (Nov 14, R6) | Test accuracy 82.16% (cross-entropy 0.511), validation accuracy 81.98% |
