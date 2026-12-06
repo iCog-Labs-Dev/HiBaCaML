@@ -60,7 +60,6 @@ from hibacaml.reporting.integrity import changed_leaves, column_fingerprints, pr
 from hibacaml.training.trainer import adam_count
 from hibacaml.training.write_policy import PolicyLayout
 
-MODE = "cifar"
 VALIDATION_FRACTION = 0.10  # per task, carved from its fit data; decisions read it, never test
 AUGMENT = True              # random crop + horizontal flip on the fit split
 EVAL_BATCH_SIZE = 500       # one evaluation shape for the 1,000 validation and 2,000 test images
@@ -378,7 +377,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     require_production_runtime()
-    cfg = override(make_hibacaml_config(MODE), **{**OVERRIDES, "seed": args.seed})
+    cfg = override(make_hibacaml_config("cifar"), **{**OVERRIDES, "seed": args.seed})
     replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if SUPPORT_POLICY == "replay" else None
     return run_experiment(cfg, support_policy=SUPPORT_POLICY, replay_supports=replay,
                           structure=STRUCTURE, promotions=PROMOTIONS)

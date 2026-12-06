@@ -62,7 +62,6 @@ from hibacaml.reporting import (
 )
 
 
-MODE = "default"
 LEARNING = "backprop"                  # "pc" or "backprop"
 PROTOCOL = "class_il"                      # or "task_il"
 PROTOTYPES_PER_SUPPORT = 20
@@ -693,7 +692,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    cfg = override(make_hibacaml_config(MODE), **{**OVERRIDES, "seed": args.seed, "task_local_heads": PROTOCOL == "task_il"})
+    cfg = override(make_hibacaml_config(), **{**OVERRIDES, "seed": args.seed, "task_local_heads": PROTOCOL == "task_il"})
     if not cfg.task_local_heads:
         require_production_runtime()
     return run_experiment(cfg, learning=LEARNING)

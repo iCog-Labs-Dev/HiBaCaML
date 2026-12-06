@@ -20,7 +20,6 @@ from hibacaml.reporting import log_progress, plot_static_run, static_task_row, w
 from hibacaml.reporting.integrity import column_fingerprints
 from hibacaml.training.trainer import adam_count
 
-MODE = "cifar"
 VALIDATION_FRACTION = 0.10
 AUGMENT = True              # random crop + horizontal flip on the fit split
 EVAL_BATCH_SIZE = 500       # one evaluation shape for the 5,000 validation and 10,000 test images
@@ -158,7 +157,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     require_production_runtime()
-    return run_experiment(override(make_hibacaml_config(MODE), **{**OVERRIDES, "seed": args.seed}))
+    return run_experiment(override(make_hibacaml_config("cifar"), **{**OVERRIDES, "seed": args.seed}))
 
 
 if __name__ == "__main__":
