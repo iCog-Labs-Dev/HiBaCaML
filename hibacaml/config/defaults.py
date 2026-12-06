@@ -197,10 +197,11 @@ class HiBaCaMLConfig:
     composer: ComposerConfig = field(default_factory=ComposerConfig)
     exact_search: ExactSearchConfig = field(default_factory=ExactSearchConfig)
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
+    global_classes: int = 10
 
     @property
     def output_dim(self) -> int:
-        return 2 if self.task_local_heads else 10
+        return 2 if self.task_local_heads else self.global_classes
 
     @property
     def token_grid(self) -> Tuple[int, int]:
@@ -244,7 +245,10 @@ class HiBaCaMLConfig:
         return self.column_pool.total_columns
 
     def to_dict(self) -> Dict[str, object]:
-        return asdict(self)
+        values = asdict(self)
+        if self.global_classes == 10:  # Preserve the historical ten-class config format.
+            del values["global_classes"]
+        return values
 
     def experiment_root_path(self) -> Path:
         return Path(self.reporting.experiment_root)

@@ -16,14 +16,16 @@ pip install -r requirements.txt
 
 ## Experiments
 
-Run from the repository root; results are written under `runs/`.
+Run from the repository root. The default Split-MNIST Class-IL command, the variants and Letters benchmarks, and both CIFAR commands require a GPU with JIT enabled. Results are written under `runs/`.
 
 | Experiment | Command |
 |---|---|
 | Split-MNIST | `python -m experiments.split_mnist` |
+| Split-Fashion-MNIST, KMNIST or Kannada-MNIST | `python -m experiments.split_mnist_variants --seed 0` |
+| Split-EMNIST Letters  | `python -m experiments.split_emnist --seed 0` |
 | Full-MNIST | `python -m experiments.mnist` |
-| Full-CIFAR-10 (GPU) | `python -m experiments.cifar --seed 0` |
-| Split-CIFAR-10 (GPU) | `python -m experiments.split_cifar --seed 0` |
+| Full-CIFAR-10 | `python -m experiments.cifar --seed 0` |
+| Split-CIFAR-10  | `python -m experiments.split_cifar --seed 0` |
 
 The method, code structure and experiment details are documented in
 [docs/Implementation_details.md](docs/Implementation_details.md).

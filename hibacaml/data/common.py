@@ -123,7 +123,7 @@ def _hierarchy_targets(
     return mid.astype(np.float32), targets.astype(np.float32)
 
 
-def _stratified_train_validation_indices(
+def stratified_train_validation_indices(
     labels: np.ndarray,
     *,
     validation_fraction: float,
@@ -162,6 +162,10 @@ def _stratified_train_validation_indices(
     return fit_indices, validation_indices
 
 
+# Saved experiment scripts import the original private spelling.
+_stratified_train_validation_indices = stratified_train_validation_indices
+
+
 def make_task(
     task_id: int,
     classes: Tuple[int, ...],
@@ -176,6 +180,7 @@ def make_task(
     reshuffle_each_pass: bool = True,
     drop_last: bool = False,
     eval_batch_size: int | None = None,
+    zero_query: bool = False,
 ) -> Task:
     """Build one task from raw `(images, labels)` splits; held-out loaders stay clean and ordered."""
 
@@ -207,6 +212,7 @@ def make_task(
         ),
         validation_loader=loader(validation, held_out, cfg.test_batches_limit),
         test_loader=loader(test, held_out, cfg.test_batches_limit),
-        task_query=_task_query(task_id, cfg.composer.query_dim),
+        task_query=(np.zeros(cfg.composer.query_dim, np.float32) if zero_query
+                    else _task_query(task_id, cfg.composer.query_dim)),
         output_dim=cfg.output_dim,
     )

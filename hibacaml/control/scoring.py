@@ -89,13 +89,13 @@ class SupportScorer:
 
     def _bundle_batch_caps(self, purpose: str) -> Dict[str, Optional[int] | bool]:
         cfg = self.cfg.exact_search
-        if purpose == "boundary":
+        if purpose in ("boundary", "fixed_initial"):
             return {
                 "current": cfg.boundary_current_data_batch_size,
                 "rollout": cfg.rollout_train_data_batch_size,
                 "worst_old": cfg.boundary_worst_old_data_batch_size,
                 "mixed_old": cfg.boundary_mixed_old_data_batch_size,
-                "include_rollout": True,
+                "include_rollout": purpose == "boundary",
             }
         if purpose == "local_swap":
             cap = cfg.local_swap_audit_data_batch_size

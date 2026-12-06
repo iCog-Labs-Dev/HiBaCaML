@@ -10,7 +10,7 @@ import numpy as np
 from hibacaml.config import HiBaCaMLConfig
 from hibacaml.data.common import (
     TASK_CLASS_PAIRS,
-    _stratified_train_validation_indices,
+    stratified_train_validation_indices,
     make_task,
 )
 from hibacaml.reporting.logger import log_progress
@@ -119,7 +119,7 @@ def build_full_cifar_task(
         eval_batch_size=eval_batch_size,
     )
     train_x, train_y, test_x, test_y = _load_cifar_arrays()
-    fit, validation = _stratified_train_validation_indices(
+    fit, validation = stratified_train_validation_indices(
         train_y, validation_fraction=validation_fraction, seed=cfg.seed
     )
     task = make_task(
@@ -174,7 +174,7 @@ def build_split_cifar_tasks(
         if not len(pair_rows) or not np.any(test_mask):
             raise ValueError(f"task {task_id} classes={classes} has an empty training or test split")
         seeds = task_seeds(cfg.seed, task_id)
-        fit, validation = _stratified_train_validation_indices(
+        fit, validation = stratified_train_validation_indices(
             train_y[pair_rows], validation_fraction=validation_fraction, seed=seeds["split"]
         )
         if not len(fit) or not len(validation):

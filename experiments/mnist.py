@@ -28,7 +28,6 @@ from hibacaml.reporting import (
 )
 
 
-MODE = "default"
 LEARNING = "backprop"  # "backprop" or "pc"
 VALIDATION_FRACTION = 0.10
 
@@ -259,5 +258,5 @@ def run_experiment(
 
 
 if __name__ == "__main__":
-    config = override(make_hibacaml_config(MODE), **OVERRIDES)
+    config = override(make_hibacaml_config(), **OVERRIDES)
     run_experiment(config)

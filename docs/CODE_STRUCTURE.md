@@ -1,6 +1,6 @@
 # HiBaCaML: Code Structure
 
-This guide maps the implementation modules to the four experiment runners. For the
+This guide maps the implementation modules to the experiment runners. For the
 learning rules, runner settings, image router and Split-CIFAR-10 controllers, see
 [Algorithm](ALGORITHM.md), [Experiments](EXPERIMENTS.md),
 [Support router](SUPPORT_ROUTER.md) and
@@ -34,6 +34,10 @@ learning rules, runner settings, image router and Split-CIFAR-10 controllers, se
   (`build_full_mnist_task`). MNIST reuses one fixed fit shuffle order on every pass.
   `router_profile` supplies the MNIST pixel encoder, tangent basis and fit seed
   to the shared image router. Deskewing is confined to the extended-tangent profile.
+
+`hibacaml/data/benchmarks.py`
+: Loads the four verified arrays for the selected MNIST-family dataset. Each
+  runner uses the same arrays to build its training tasks and test population.
 
 `hibacaml/data/cifar.py`
 : Loads CIFAR-10 and builds the Split-CIFAR-10 tasks (`build_split_cifar_tasks`)
@@ -326,11 +330,11 @@ ordinary per-batch lifecycle.
   directory plus config re-rooting), `log_runtime` (logs the backend and devices,
   returns backend, Git revision and JAX/jaxlib versions) and
   `architecture_metadata` (layout, tokens and parameter count for CIFAR).
-  `require_production_runtime` checks for GPU and enabled JIT at the Split-MNIST
-  Class-IL and both CIFAR command-line entry points.
+  `require_production_runtime` checks for GPU and enabled JIT in ordinary
+  Split-MNIST Class-IL, both MNIST-family benchmark runners and both CIFAR entry points.
 
 `hibacaml/reporting/`
-: Four modules, one job each. `logger.py` is the progress logger and
+: `logger.py` is the progress logger and
   imports only the standard library; `rollout_logging()` demotes clone progress lines to DEBUG. `export.py` owns
   snapshot assembly, task artifact export, checkpoint serialization, the final
   bundle, and the two files written while a run is in flight (`events.jsonl`,
@@ -347,12 +351,26 @@ ordinary per-batch lifecycle.
   checks (`fingerprint`, `column_fingerprints`, `leaf_digests`,
   `learning_state_signature`). Its `preserve_reporting_state` context manager
   restores the trainer RNG and cached graph state after observation.
+  `class_il.py` scores mixed global-class predictions and computes acquisition,
+  backward transfer, forgetting and newest-class capture.
 
 ### 1.6 Runners
 
 `experiments/split_mnist.py`
 : Split-MNIST: configuration overrides, task construction, training with the
   MNIST support controller, image-only Class-IL evaluation, and the optional Task-IL path.
+
+`experiments/split_mnist_variants.py`
+: Owns the five-pair experiment for Fashion-MNIST, KMNIST and Kannada-MNIST. Edit
+  `DATASET` and this file’s `OVERRIDES` to change the dataset or model.
+
+`experiments/split_emnist.py`
+: Owns the 26-class Letters model, both schedules, and the per-letter comparisons
+  at 10, 20 and 26 learned letters. Edit `SCHEDULE` and this file’s `OVERRIDES`.
+
+Each runner constructs its trainer and D20 bank and executes its own boundary
+loop. `hibacaml/training/routed.py` handles checkpoint reload and prediction
+over selected rows. [Public reload example](SUPPORT_ROUTER.md#split-mnist-integration)
 
 `experiments/mnist.py`
 : Full-MNIST: one ten-class task on a fixed bank of columns, epoch-level
@@ -373,8 +391,9 @@ ordinary per-batch lifecycle.
 ### 2.1 Split-MNIST
 
 Class-IL is the default. The runner sets ten-way targets, replaces task queries
-with zeros and seals pair-specific test loaders before registration. The teacher
-selects training supports. The boundary loop lives in `_run_class_il`.
+with zeros and seals pair-specific test loaders before registration. The
+backprop benchmark fixes the T0 support and starts teacher search at T1.
+The digit runner’s boundary loop lives in `_run_class_il`.
 
 1. Train the task with `train_task` and use supplied-support validation for its completion report.
 2. Save the checkpoint and fit one router entry on the current task's ordered
@@ -480,7 +499,7 @@ and backpropagation (`"backprop"`). Both CIFAR runners use backpropagation.
   evaluation semantics. Its target-free evaluation path is also feedforward-only
   and never falls through to iterative predictive-coding inference.
 
-All four runners default to `"backprop"`.
+All runners default to `"backprop"`.
 
 ## 4. Reading Order
 
@@ -513,5 +532,5 @@ order:
    `hibacaml/training/backprop.py` for the two learner contracts.
 9. `hibacaml/experiment.py` for the shared runner wiring, and
    `hibacaml/reporting/` for run records and plots.
-10. The four runners in `experiments/` for protocol selection, task construction,
+10. The runners in `experiments/` for protocol selection, task construction,
     metric aggregation and reporting.

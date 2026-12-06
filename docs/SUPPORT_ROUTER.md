@@ -1,6 +1,6 @@
 # Support router
 
-The teacher chooses which columns train on each task. At inference, the **support router** selects one of the saved sets of nonshared columns from the input alone. The runner adds the always-active shared columns. The router is a reusable component for MNIST grayscale and CIFAR RGB inputs. **Split-MNIST integrates it for Class-IL with either learner and for optional Task-IL validation with backprop.**
+The backprop Class-IL benchmark fixes the first nonshared support and the teacher chooses subsequent training supports. At inference, the **support router** selects one of the saved sets of nonshared columns from the input alone. The runner adds the always-active shared columns. The router is a reusable component for MNIST grayscale and CIFAR RGB inputs. Split-MNIST integrates it for Class-IL with either learner and for optional Task-IL validation with backprop. The MNIST variants and EMNIST Letters runners each build and acquire their own D20 bank.
 
 ## Shared component
 
@@ -12,7 +12,7 @@ A `RouterProfile` defines how to encode an input, which small changes to allow w
 
 ## Split-MNIST integration
 
-Each task fits `PROTOTYPES_PER_SUPPORT` centroids (default 20) on all current fit images pooled across its two digits. For prediction, the classifier receives the **original normalized image**, the three selected nonshared columns plus two shared columns, their saved certificates, and an all-zero composer query. Only the router’s view of the image is deskewed under the default profile. [MNIST profiles](../hibacaml/data/mnist.py)
+Each task fits `PROTOTYPES_PER_SUPPORT` centroids (default 20) on all current fit images pooled across its class group. For prediction, the classifier receives the **original normalized image**, the three selected nonshared columns plus two shared columns, their saved certificates, and an all-zero composer query. Only the router’s view of the image is deskewed under the default profile. [MNIST profiles](../hibacaml/data/mnist.py)
 
 Run `python -m experiments.split_mnist --seed 0` on GPU with JIT enabled. Set `ROUTER_MODE` to `DESKEWED_EXTENDED_TANGENT` or `SHIFT_ROTATION_TANGENT` at the top of the runner. Both allow centroid shifts of ±1 pixel and rotations of ±10°. The deskewed profile also allows scale and shear coefficients of ±0.10 and thickness of ±0.5. The fit seed is `[run_seed, history_index, 0, 1, task_id]`, where `history_index` is 0 for flattened tokens and 1 for 7×7 patch tokens. In either layout the router sees the whole digit image. [MNIST profile definitions](../hibacaml/data/mnist.py)
 
@@ -26,7 +26,7 @@ from experiments.split_mnist import load_routed_model, predict_routed
 
 trainer, bank = load_routed_model(run_root, boundary=4)
 probabilities, routing = predict_routed(trainer, bank, raw_images, jax.random.PRNGKey(0))
-digits = probabilities.argmax(axis=1)
+classes = probabilities.argmax(axis=1)
 ```
 
 With `PROTOCOL = "task_il"`, the headline test matrix uses each task’s saved support and its original query. Backprop can additionally compare routed and supplied supports on **validation**, using a zero query for both. This observer saves `task_<t>/router_bank.npz`. Setting `ROUTER_MODE = None` disables it in Task-IL, and PC bypasses it.
