@@ -12,7 +12,7 @@ from hibacaml.config import HiBaCaMLConfig
 from hibacaml.control.router import RouterProfile, image_tangents
 from hibacaml.data.common import (
     TASK_CLASS_PAIRS,
-    _stratified_train_validation_indices,
+    stratified_train_validation_indices,
     make_task,
 )
 from hibacaml.reporting.integrity import fingerprint
@@ -30,7 +30,7 @@ def _load_mnist_arrays() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray
     return train_x, train_y, test_x, test_y
 
 
-def _normalize_images(images: np.ndarray) -> np.ndarray:
+def normalize_images(images: np.ndarray) -> np.ndarray:
     images = images.astype(np.float32) / 255.0
     if images.ndim == 3:
         images = images[..., None]
@@ -38,6 +38,9 @@ def _normalize_images(images: np.ndarray) -> np.ndarray:
     std = np.float32(0.3081)
     return (images - mean) / std
 
+
+# Archived studies import this historical name.
+_normalize_images = normalize_images
 
 _ROWS, _COLS = np.indices((28, 28), dtype=np.float64)
 ROUTER_HISTORIES = {(28, 28): ("anchor", 0), (7, 7): ("patch7", 1)}
@@ -72,10 +75,10 @@ def _router_pixels(images, *, deskew):
         raise ValueError("MNIST routing requires a batch of raw uint8 28x28 images")
     images = images.reshape(len(images), 28, 28)
     if not deskew:
-        return _normalize_images(images).reshape(len(images), 784)
+        return normalize_images(images).reshape(len(images), 784)
     features = np.empty((len(images), 784), dtype=np.float32)
     for i, image in enumerate(images):
-        features[i] = _normalize_images(_deskew(image)).ravel()
+        features[i] = normalize_images(_deskew(image)).ravel()
     return features
 
 
@@ -100,14 +103,14 @@ def router_profile(mode, patch_size, *, seed=0, centroids_per_support=20):
         identity={"format": "split_mnist_tangent_router_v1", "mode": mode, "patch_size": list(patch_size)},
         feature_dim=784, encode=partial(_router_pixels, deskew=extended),
         tangents=partial(image_tangents, image_shape=(28, 28, 1),
-                         background=float(_normalize_images(np.uint8(0))), extended=extended),
+                         background=float(normalize_images(np.uint8(0))), extended=extended),
         bounds=bounds, seed_prefix=(seed, ROUTER_HISTORIES[patch_size][1], 0, 1),
         centroids_per_support=centroids_per_support,
         identity_aliases=({"mode": _STUDY_LABELS[mode]},),
     )
 
 
-def _make_task(task_id, classes, cfg, *, train, validation, test, shuffle_seed) -> Task:
+def _make_task(task_id, classes, cfg, *, train, validation, test, shuffle_seed, zero_query=False) -> Task:
     # TODO: Use a deterministic epoch-dependent seed so training reshuffles between epochs.
     return make_task(
         task_id,
@@ -116,10 +119,30 @@ def _make_task(task_id, classes, cfg, *, train, validation, test, shuffle_seed) 
         train=train,
         validation=validation,
         test=test,
-        normalize=_normalize_images,
+        normalize=normalize_images,
         train_seed=shuffle_seed,
         reshuffle_each_pass=False,
+        zero_query=zero_query,
     )
+
+
+def _row_record(fit, validation):
+    return dict(fit_rows_sha256=fingerprint(fit), validation_rows_sha256=fingerprint(validation))
+
+
+def _letter_split(labels, classes, validation_fraction, seed):
+    fits, validations, records = [], [], {}
+    for label in classes:
+        rows = np.flatnonzero(labels == label)
+        rng = np.random.default_rng(np.random.SeedSequence([seed, label]))
+        rng.shuffle(rows)
+        n_validation = round(len(rows) * validation_fraction)
+        valid_rows, fit_rows = np.sort(rows[:n_validation]), np.sort(rows[n_validation:])
+        fits.append(fit_rows)
+        validations.append(valid_rows)
+        records[str(label)] = dict(_row_record(fit_rows, valid_rows),
+                                   fit_count=len(fit_rows), validation_count=len(valid_rows))
+    return np.sort(np.concatenate(fits)), np.sort(np.concatenate(validations)), records
 
 
 def build_split_mnist_tasks(
@@ -127,28 +150,34 @@ def build_split_mnist_tasks(
     *,
     limit: int | None = None,
     validation_fraction: float = 0.10,
-    row_digests: dict[int, dict[str, str]] | None = None,
+    row_digests: dict | None = None,
+    arrays=None,
+    class_groups=TASK_CLASS_PAIRS,
+    per_class_split: bool = False,
+    zero_query: bool = False,
 ) -> Tuple[Task, ...]:
-    """Build the Split-MNIST tasks."""
+    """Build tasks on canonical rows. Per-letter splits keep the EMNIST schedules paired."""
 
-    train_x, train_y, test_x, test_y = _load_mnist_arrays()
+    train_x, train_y, test_x, test_y = _load_mnist_arrays() if arrays is None else arrays
     task_count = cfg.num_tasks if limit is None else min(cfg.num_tasks, limit)
 
     tasks = []
-    for task_id, classes in enumerate(TASK_CLASS_PAIRS[:task_count]):
-        pair_rows = np.flatnonzero(np.isin(train_y, classes))
+    for task_id, classes in enumerate(class_groups[:task_count]):
         test_mask = np.isin(test_y, np.asarray(classes))
-        fit, validation = _stratified_train_validation_indices(
-            train_y[pair_rows],
-            validation_fraction=validation_fraction,
-            seed=cfg.seed + task_id,
-        )
-        fit, validation = pair_rows[fit], pair_rows[validation]
+        if per_class_split:
+            fit, validation, class_records = _letter_split(train_y, classes, validation_fraction, cfg.seed)
+        else:
+            rows = np.flatnonzero(np.isin(train_y, classes))
+            fit, validation = stratified_train_validation_indices(
+                train_y[rows], validation_fraction=validation_fraction, seed=cfg.seed + task_id,
+            )
+            fit, validation = rows[fit], rows[validation]
         if row_digests is not None:
-            row_digests[task_id] = {
-                "fit_rows_sha256": fingerprint(fit),
-                "validation_rows_sha256": fingerprint(validation),
-            }
+            row_digests[task_id] = _row_record(fit, validation)
+            if arrays is not None:
+                row_digests[task_id].update(fit_count=len(fit), validation_count=len(validation))
+            if per_class_split:
+                row_digests[task_id]["classes"] = class_records
         task = _make_task(
             task_id,
             classes,
@@ -157,6 +186,7 @@ def build_split_mnist_tasks(
             validation=(train_x[validation], train_y[validation]),
             test=(test_x[test_mask], test_y[test_mask]),
             shuffle_seed=cfg.seed + task_id,
+            zero_query=zero_query,
         )
         tasks.append(task)
         log_progress(
@@ -183,7 +213,7 @@ def build_full_mnist_task(
         raise ValueError("Full-MNIST requires task_local_heads=False")
     split_seed = cfg.seed if split_seed is None else int(split_seed)
     train_x, train_y, test_x, test_y = _load_mnist_arrays()
-    fit_indices, validation_indices = _stratified_train_validation_indices(
+    fit_indices, validation_indices = stratified_train_validation_indices(
         train_y,
         validation_fraction=validation_fraction,
         seed=split_seed,
