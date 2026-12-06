@@ -29,11 +29,13 @@ from hibacaml.control.scoring import SupportScorer
 from hibacaml.control.role_shells import RoleShellController
 from hibacaml.control.support import (
     build_full_support,
+    default_nonshared_support,
     enumerate_nonshared_supports,
     enumerate_reserve_recruitment_supports,
     one_swap_neighbors,
 )
 from hibacaml.reporting import append_event, rollout_logging
+from hibacaml.reporting.integrity import preserve_reporting_state
 from hibacaml.types import (
     BoundaryBundle,
     ControllerSearchRow,
@@ -519,6 +521,20 @@ class ExactSearchService:
             reason=reason,
         )
         return accepted_nonshared, accepted_phi, accepted_source, proposal_row
+
+    def install_fixed_initial(self) -> None:
+        """Install T0's default tuple and give the teacher one measured validation row."""
+        trainer, phi = self.trainer, self.cfg.phi
+        support = default_nonshared_support(self.cfg)
+        trainer._record_timing(0, "rollout_update_invocations", 0)
+        trainer.set_boundary_choice(0, support, phi)
+        trainer.set_current_support(0, support, phi)
+        with preserve_reporting_state(trainer):
+            bundle = self.scorer.make_bundle(trainer, 0, purpose="fixed_initial")
+            objective = self.scorer.objective(trainer, 0, support, bundle, refresh_certificates=False)
+        self._record_replay_row(
+            provenance="boundary", task_id=0, nonshared=support, phi=phi, objective=objective,
+        )
 
     def boundary_search(self, task_id: int) -> Tuple[Tuple[int, ...], PhiConfig]:
         search_started = time.perf_counter()
