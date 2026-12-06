@@ -54,7 +54,7 @@ def prepare_run_root(
     return cfg, run_output_root
 
 
-def _log_run_summary(cfg, tasks, learning: str, structure) -> None:
+def _log_run_summary(cfg, tasks, learning: str, structure, dataset=None) -> None:
     """Log the derived facts worth catching wrong in a run's first second.
 
     Everything here is computed from cfg/tasks/structure. Anything static about
@@ -62,7 +62,7 @@ def _log_run_summary(cfg, tasks, learning: str, structure) -> None:
     """
     pool = cfg.column_pool
     classes = len(tasks[0].classes) if tasks else 0
-    dataset = "CIFAR-10" if cfg.input_shape[-1] == 3 else "MNIST"
+    dataset = dataset or ("CIFAR-10" if cfg.input_shape[-1] == 3 else "MNIST")
     protocol = f"{'Full' if len(tasks) == 1 and classes == 10 else 'Split'}-{dataset}"
     log_progress(
         f"protocol={protocol} tasks={len(tasks)} classes={classes} "
@@ -117,7 +117,7 @@ def build_trainer(
         graph_state_initializer=FeedforwardStateInit(),
         shared_k_connectivity=shared_k_connectivity,
     )
-    _log_run_summary(cfg, tasks, learning, structure)
+    _log_run_summary(cfg, tasks, learning, structure, (experiment_metadata or {}).get("dataset"))
 
     params = initialize_params(structure, jax.random.PRNGKey(cfg.seed))
     log_progress("parameter initialization complete", component="runner")
