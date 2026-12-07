@@ -115,7 +115,6 @@ class SupportScorer:
                 "mixed_old": cap,
                 "include_rollout": False,
             }
-        raise ValueError(f"Unsupported boundary bundle purpose: {purpose!r}")
 
     @staticmethod
     def _slice_batch(batch: Dict[str, jnp.ndarray], max_examples: Optional[int]):

@@ -111,6 +111,7 @@ class ExactSearchService:
         bundle: BoundaryBundle,
     ) -> List[ControllerSearchRow]:
         """One row per phi, with identical trajectories executed once."""
+        
         with rollout_logging():
             prefix, state, remaining = self._rollout_prefix(task_id, support_cols, bundle)
             leaders: Dict[Tuple[float, float, float], _Trajectory] = {}
@@ -171,6 +172,7 @@ class ExactSearchService:
 
     def _observe(self, clone, task_id, support_cols, bundle, final_state, task) -> _Trajectory:
         """Everything the trajectory produces before phi's penalty is applied."""
+
         objective = self.scorer.objective(
             clone,
             task_id,
@@ -206,6 +208,7 @@ class ExactSearchService:
 
     def _controller_row(self, traj: _Trajectory, phi: PhiConfig) -> ControllerSearchRow:
         """The one constructor for leader and reconstructed rows alike."""
+
         phi_l1_penalty = self.cfg.exact_search.controller_l1_penalty * phi_l1_distance(
             phi,
             self.cfg.phi,
@@ -299,6 +302,7 @@ class ExactSearchService:
         bundle: BoundaryBundle,
     ) -> List[Dict[str, float]]:
         """Score supports in configured-width chunks, dropping the padding."""
+
         objectives: List[Dict[str, float]] = []
         for chunk, real_count in candidate_chunks(
             tuple(supports),
@@ -404,11 +408,7 @@ class ExactSearchService:
         original_phi: PhiConfig,
         bundle: BoundaryBundle,
     ) -> Tuple[Tuple[int, ...], PhiConfig, str, ReplayProposalRow]:
-        """Three-stream replay-bank reselection at a task boundary.
-
-        Compares the exact-search winner ("original"), its best 1-hop
-        refinement ("local"), and replay-bank candidates ("replay") under the
-        penalised objective."""
+        """Three-stream replay-bank reselection at a task boundary."""
 
         cfg = self.cfg.exact_search
         full_support = build_full_support(self.cfg, original_nonshared)
@@ -524,6 +524,7 @@ class ExactSearchService:
 
     def install_fixed_initial(self) -> None:
         """Install T0's default tuple and give the teacher one measured validation row."""
+
         trainer, phi = self.trainer, self.cfg.phi
         support = default_nonshared_support(self.cfg)
         trainer._record_timing(0, "rollout_update_invocations", 0)
@@ -537,6 +538,7 @@ class ExactSearchService:
         )
 
     def boundary_search(self, task_id: int) -> Tuple[Tuple[int, ...], PhiConfig]:
+
         search_started = time.perf_counter()
         bundle = self.scorer.make_bundle(self.trainer, task_id, purpose="boundary")
         support_candidates = tuple(enumerate_nonshared_supports(self.cfg))
@@ -814,12 +816,8 @@ class ExactSearchService:
         return rows
 
     def local_one_swap(self, task_id: int) -> Tuple[int, ...]:
-        """In-task support refinement.
+        """In-task support refinement."""
 
-        Merges 1-hop neighbours with replay-bank candidates filtered by
-        `replay_overlap_floor`, scores the union under the penalised objective,
-        and accepts the best candidate if it beats current by `local_swap_margin`.
-        """
         if task_id == 0:
             return self.trainer.current_nonshared
 

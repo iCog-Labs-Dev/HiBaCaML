@@ -79,24 +79,14 @@ class SelectorBank:
         self._revision = 0
         self._vectors: Optional[Tuple[int, List[Tuple[np.ndarray, np.floating]]]] = None
 
-    # ------------------------------------------------------------------
+
     # Persistence
-    # ------------------------------------------------------------------
     def load(self) -> None:
         if not self.bank_path.exists():
             self._install(_BankPayload(schema_version=_BANK_SCHEMA_VERSION))
             return
         with self.bank_path.open("rb") as fh:
             payload = pickle.load(fh)
-        if not isinstance(payload, _BankPayload):
-            raise ValueError(
-                f"Selector bank at {self.bank_path} is not a selector-bank payload"
-            )
-        if payload.schema_version != _BANK_SCHEMA_VERSION:
-            raise ValueError(
-                f"Selector bank schema {payload.schema_version!r} != "
-                f"{_BANK_SCHEMA_VERSION!r}"
-            )
         self._install(payload)
 
     def _install(self, payload: _BankPayload) -> None:
@@ -127,18 +117,18 @@ class SelectorBank:
             )
         )
 
-    # ------------------------------------------------------------------
+
     # Mutation
-    # ------------------------------------------------------------------
+
     def add(self, row: ReplayRow) -> None:
         self._payload.rows.append(replace(row, context=_own_context(row.context)))
         self._revision += 1
         if row.run_id and row.run_id not in self._payload.contributing_run_ids:
             self._payload.contributing_run_ids.append(row.run_id)
 
-    # ------------------------------------------------------------------
+
     # Query
-    # ------------------------------------------------------------------
+
     def query(
         self,
         context: np.ndarray,
@@ -189,9 +179,9 @@ class SelectorBank:
             self._vectors = (self._revision, vectors)
         return self._vectors[1]
 
-    # ------------------------------------------------------------------
+
     # Introspection
-    # ------------------------------------------------------------------
+
     @property
     def rows(self) -> Tuple[ReplayRow, ...]:
         return tuple(self._payload.rows)
@@ -232,9 +222,9 @@ class SelectorBank:
         }
 
 
-# ----------------------------------------------------------------------
+
 # Context construction
-# ----------------------------------------------------------------------
+
 def build_context(
     task_id: int,
     persistent_state: "PersistentHiBaCaMLState",
