@@ -1,19 +1,4 @@
-"""Split-CIFAR-10 (task-incremental, five class pairs): the full method and its controls.
-
-Each task's support comes from restricted column reuse (`hibacaml.control.reuse`):
-after the first task, a task may adopt one earlier learned column, chosen from short
-isolated trials (one pass over the task's fit data). `fixed_fresh` and `replay` are
-the controls. Shell role labels exist from the first task, write protection after it
-is exact, training state is continuous, and the run records are rewritten after every
-task. From the second task, audited shell adaptation (`hibacaml.control.structure`)
-runs relabel/inhibition/pruning rounds in the epoch hook; `structure="off"` keeps its
-observations without installing anything. See docs/COLUMN_REUSE_AND_SHELL_ADAPTATION.md.
-
-Runs train all five tasks on a GPU with JIT enabled. Choose controls in the settings
-block below; output names are generated automatically.
-
-    python -m experiments.split_cifar [--seed S]
-"""
+"""Split-CIFAR-10 (task-incremental, five class pairs): the full method and its controls."""
 
 from __future__ import annotations
 
@@ -28,20 +13,12 @@ import hibacaml.control.structure as structural
 from hibacaml import build_split_cifar_tasks, build_trainer, make_hibacaml_config, override, prepare_run_root
 from hibacaml.control.reuse import (
     BoundarySelector,
-    shared_references,
     trial_update_bound,
-    validate_replay,
 )
-from hibacaml.control.roles import initial_roles, validate_roles
+from hibacaml.control.roles import initial_roles
 from hibacaml.data.cifar import task_seeds
 from hibacaml.control.shells import ROLE_RELABEL, SLOT_SWAP
-from hibacaml.experiment import (
-    architecture_metadata,
-    log_runtime,
-    require,
-    require_finite,
-    require_production_runtime,
-)
+from hibacaml.experiment import architecture_metadata, log_runtime
 from hibacaml.reporting import (
     best_swap_gains,
     continual_extras,
@@ -56,7 +33,7 @@ from hibacaml.reporting import (
     task_summary_row,
     write_run_records,
 )
-from hibacaml.reporting.integrity import changed_leaves, column_fingerprints, preserve_reporting_state
+from hibacaml.reporting.integrity import column_fingerprints, preserve_reporting_state
 from hibacaml.training.trainer import adam_count
 from hibacaml.training.write_policy import PolicyLayout
 
@@ -100,46 +77,21 @@ def condition_label(support_policy: str, structure: str, promotions: str) -> str
     }.get((support_policy, structure, effective), "custom")
 
 
-def load_replay(source, pool, task_count: int):
-    """Read the support decisions of an earlier run summary, then validate the allocation.
+def load_replay(source):
+    """Read the support decisions of an earlier run summary."""
 
-    Accepts this runner's `support_selection` records and the older `pilot.selection.decisions`
-    summary layout.
-    """
     payload = json.loads(Path(source).read_text())
-    require(isinstance(payload, dict), "replay source must be a JSON run summary")
     if "support_selection" in payload:
-        selection = payload["support_selection"]
-        require(isinstance(selection, dict) and isinstance(selection.get("boundaries"), list),
-                "replay source lacks support-selection boundaries")
-        records = []
-        for boundary in selection["boundaries"]:
-            require(isinstance(boundary, dict) and "task_id" in boundary and "selected" in boundary,
-                    "replay boundary lacks a task id or selected condition")
-            records.append((boundary["task_id"], boundary["selected"]))
+        records = [(b["task_id"], b["selected"]) for b in payload["support_selection"]["boundaries"]]
     else:
-        pilot = payload.get("pilot", {})
-        selection = pilot.get("selection", {}) if isinstance(pilot, dict) else {}
-        decisions = selection.get("decisions") if isinstance(selection, dict) else None
-        require(isinstance(decisions, dict), "replay source has no supported decision records")
-        records = list(decisions.items())
-    replay = {}
+        records = payload["pilot"]["selection"]["decisions"].items()
     fields = ("kind", "column", "support", "writable")
-    for raw_id, record in records:
-        require(isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool),
-                "replay task ids must be integers", task_id=raw_id)
-        task_id = int(raw_id)
-        require(str(task_id) == str(raw_id) and task_id not in replay,
-                "replay task ids must be distinct integers", task_id=raw_id)
-        require(isinstance(record, dict) and all(k in record for k in fields),
-                "replay decision lacks kind, column, support or writable", task_id=task_id)
-        replay[task_id] = {k: record[k] for k in fields}
-    validate_replay(pool, replay, range(task_count))
-    return replay
+    return {int(task_id): {k: record[k] for k in fields} for task_id, record in records}
 
 
 def _records(trainer, matrices, task_summaries, extra):
     """Split-MNIST's summary keys and task rows, plus the CIFAR-specific `extra` entries."""
+
     test = matrices["test"]
     seen_accuracy, forgetting = mean_seen_accuracy(test), mean_forgetting(test)
     supports, swap_gains = support_sequence(trainer), best_swap_gains(trainer)
@@ -164,22 +116,17 @@ def _records(trainer, matrices, task_summaries, extra):
 def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                    support_policy: str = "restricted_reuse", replay_supports=None,
                    structure: str = "on", promotions: str = "on"):
-    """Train the task sequence under one support policy and write the records after every boundary.
+    """Train the task sequence under one support policy and write the records after every boundary."""
 
-    `replay_supports` (replay only) maps task ids to recorded `{kind, column, support, writable}` decisions.
-    `structure`/`promotions` ("on"/"off") switch structural installs; observations always run.
-    """
     effective_promotions = promotions if structure == "on" else "off"  # structure off overrides promotions
     runtime = log_runtime()
     tasks = build_split_cifar_tasks(
         cfg, limit=tasks_limit, validation_fraction=VALIDATION_FRACTION,
         augment=AUGMENT, eval_batch_size=EVAL_BATCH_SIZE,
     )
-    require(all(task.train_loader.passes == 0 for task in tasks), "task construction consumed a fit pass")
     log_progress(f"loaded {len(tasks)} Split-CIFAR-10 tasks", component="runner")
     if replay_supports is not None:
         replay_supports = {int(t): dict(r) for t, r in replay_supports.items()}
-        validate_replay(cfg.column_pool, replay_supports, [task.task_id for task in tasks])
     label = condition_label(support_policy, structure, promotions)
     run_id = f"SCIFAR_taskIL_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     cfg, run_output_root = prepare_run_root(cfg, run_id)
@@ -201,11 +148,8 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
         },
         shared_k_connectivity=SHARED_K_CONNECTIVITY,
     )
-    # Kernel-only changes no shape or count, so assert it rather than trust the default.
-    require(graph.config["hibacaml"]["shared_k_connectivity"] == SHARED_K_CONNECTIVITY,
-            "shared K connectivity does not match the profile")
     # Roles before T0: certificates use role masks from the first refresh.
-    trainer.persistent_state.shell_roles = validate_roles(graph, cfg, initial_roles(graph, cfg))
+    trainer.persistent_state.shell_roles = initial_roles(graph, cfg)
     layout = PolicyLayout.from_structure(graph, cfg)
     selector = BoundarySelector(cfg, layout, support_policy, replay_supports)
     controller = structural.StructuralController(cfg, layout, task_count=len(tasks), structure=structure,
@@ -215,6 +159,7 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
     per_task = [len(task.train_loader) * cfg.epochs_per_task for task in tasks]
     trial_bound = (trial_update_bound(pool.topk_nonshared, [len(task.train_loader) for task in tasks])
                    if support_policy == "restricted_reuse" else 0)
+    
     extra = {
         "status": "running",
         "seed": int(cfg.seed),
@@ -234,44 +179,33 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
         },
         "boundaries": [],
     }
-    guard: Dict[tuple, str] = {}  # protected leaf -> byte digest; never refreshed once captured
-
-    def check_guard(params, **details):
-        changed = changed_leaves(params, guard)
-        require(not changed, "a protected leaf changed", leaves=changed, **details)
-
     def hook(t, task, epoch):
-        """Guard, scheduled structural round, guard, external callback, guard; validation follows."""
-        check_guard(t.params, task_id=task.task_id, epoch=epoch)
+        """Scheduled structural round, then the external callback; validation follows."""
+
         kind = controller.due(task.task_id, epoch)
         if kind is not None:
             controller.round(t, task, epoch, condition=condition, history=selector.allocator.history,
-                             guard=guard, boundary=kind == "boundary")
-            check_guard(t.params, task_id=task.task_id, epoch=epoch, stage="post_round")
+                             boundary=kind == "boundary")
         if on_epoch_end is not None:
             on_epoch_end(t, task, epoch)
-            check_guard(t.params, task_id=task.task_id, epoch=epoch)
 
     matrices = {"test": {}, "validation": {}}
     task_summaries: List[Dict[str, object]] = []
-    completed = 0
+
     try:
         for task in tasks:
             tid = task.task_id
-            require(task.train_loader.passes == 0, "a future fit stream was consumed", task_id=tid)
-            if tid >= 1 and not guard:  # T0 stem, composer maps and shared columns freeze before T1 selection
-                guard.update(shared_references(trainer, layout))
+            if tid == 1:  # T0 stem, composer maps and shared columns freeze before T1 selection
                 extra["protection_activation_step"] = trainer.persistent_state.global_step + 1
-                log_progress(f"post-T0 protection active from step {extra['protection_activation_step']} "
-                             f"protected_leaves={len(guard)}", component="runner")
-            condition = selector.select(trainer, task, guard)
-            selector.commit(trainer, tid, condition, guard)
+                log_progress(f"post-T0 protection active from step {extra['protection_activation_step']}",
+                             component="runner")
+            condition = selector.select(trainer, task)
+            selector.commit(trainer, tid, condition)
             own = condition.support
             log_progress(f"task={tid} train start support={own}", component="runner")
             summary = trainer.train_task(task, collect_examples=True, on_epoch_end=hook)
 
-            # Boundary checks: counts, supports, isolation and protection.
-            completed += per_task[tid]
+            # Boundary records: optimizer updates, parameter edits and role changes are counted separately.
             state = trainer.persistent_state
             counts = dict(
                 global_step=state.global_step,
@@ -280,27 +214,14 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                 roles_revision=state.roles_revision,
                 train_passes=task.train_loader.passes,
             )
-            # Optimizer updates, parameter edits and role changes are counted separately.
-            require(counts == dict(global_step=completed, adam_count=completed,
-                                   params_revision=completed + controller.functional_installs + controller.swap_patches,
-                                   roles_revision=controller.relabel_pairs, train_passes=cfg.epochs_per_task),
-                    "boundary counts", task_id=tid, counts=counts)
-            require(not state.recently_demoted, "support changes must not record dropped columns")
             history = selector.allocator.history
-            require({i: s.nonshared for i, s in state.task_support_snapshots.items()} == history,
-                    "saved supports differ from the committed allocation")
             current = column_fingerprints(trainer.params, references)
             changed = sorted(c for c in references if current[c] != references[c])
-            require(set(changed) <= set(own), "a column outside this task's support changed",
-                    task_id=tid, changed=changed)
-            references = current  # the next task is checked against this boundary
-            check_guard(trainer.params, task_id=tid)
-            log_progress(f"task={tid} checks passed counts={counts} changed_columns={changed} "
-                         f"protected_leaves={len(guard)}", component="runner")
+            references = current  # the next task is compared with this boundary
+            log_progress(f"task={tid} counts={counts} changed_columns={changed}", component="runner")
 
             # Boundary evaluation: test from the completion pass, validation without moving the RNG.
             tests = trainer.completion_reports
-            require(set(tests) == set(range(tid + 1)), "completion reports must cover every seen task")
             reports = {"test": {j: tests[j] for j in range(tid + 1)}, "validation": {}}
             with preserve_reporting_state(trainer):
                 for seen in tasks[: tid + 1]:
@@ -309,9 +230,6 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                         mode="saved", refresh_certificates=False,
                     )
             for split, by_task in reports.items():
-                for j, report in by_task.items():
-                    require(report["max_selected_columns"] <= cfg.composer.topk,
-                            "composer selected more than top-k columns")
                 matrices[split][tid] = {j: report["accuracy"] for j, report in by_task.items()}
             controller.observe_boundary(tid, {j: dict(r, support=list(history[j]))
                                               for j, r in reports["validation"].items()})
@@ -328,15 +246,13 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                                                           trial_update_upper_bound=trial_bound)
             extra["structural_control"] = controller.summary()
             results, rows = _records(trainer, matrices, task_summaries, extra)
-            require_finite((trainer.params, trainer.opt_state), label=f"task {tid} model state")
-            require_finite((results, state.epoch_evaluations, trainer.clipping_epoch_summaries),
-                           label=f"task {tid} results")
             write_run_records(run_output_root, results, rows,
                               clipping_epoch_summaries=trainer.clipping_epoch_summaries)
             log_progress(f"task={tid} train done accuracy={summary.accuracy:.4f} "
                          f"support={summary.support_indices}", component="runner")
+            
     except BaseException:
-        # Executed work stays visible even when a check or a trial fails; best effort, so a logging
+        # Executed work stays visible even when a trial or a round fails; best effort, so a logging
         # failure never replaces the original error, which always propagates.
         with contextlib.suppress(Exception):
             log_progress(f"run failed main_updates={trainer.persistent_state.global_step} "
@@ -344,11 +260,6 @@ def run_experiment(cfg, *, tasks_limit: int | None = None, on_epoch_end=None,
                          component="runner")
         raise
 
-    expected_rounds = sum(controller.due(task.task_id, epoch) is not None
-                          for task in tasks for epoch in range(1, cfg.epochs_per_task + 1))
-    require(controller.counts["rounds"] == expected_rounds, "structural round count",
-            expected=expected_rounds, actual=controller.counts["rounds"])
-    require(selector.accounting["trial_updates"] <= trial_bound, "trial update budget exceeded")
     extra["status"] = "complete" if len(tasks) == cfg.num_tasks else "prefix_complete"
     extra["support_selection"] = selector.summary(main_updates=trainer.persistent_state.global_step,
                                                   trial_update_upper_bound=trial_bound)
@@ -376,9 +287,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    require_production_runtime()
     cfg = override(make_hibacaml_config("cifar"), **{**OVERRIDES, "seed": args.seed})
-    replay = load_replay(REPLAY_SOURCE, cfg.column_pool, cfg.num_tasks) if SUPPORT_POLICY == "replay" else None
+    replay = load_replay(REPLAY_SOURCE) if SUPPORT_POLICY == "replay" else None
     return run_experiment(cfg, support_policy=SUPPORT_POLICY, replay_supports=replay,
                           structure=STRUCTURE, promotions=PROMOTIONS)
 

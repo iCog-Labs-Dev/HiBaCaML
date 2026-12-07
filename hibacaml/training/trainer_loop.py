@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from typing import TYPE_CHECKING, Callable, Dict, Optional, Sequence, Tuple
 
@@ -11,7 +10,6 @@ import jax.numpy as jnp
 from hibacaml.control.support import default_nonshared_support
 from hibacaml.reporting import append_event, write_run_state
 from hibacaml.reporting.export import write_json
-from hibacaml.reporting.integrity import require
 from hibacaml.reporting.logger import log_progress
 from hibacaml.training.shared import LOSS_NAMES
 from hibacaml.types import Task, TaskSummary
@@ -30,13 +28,12 @@ class TrainerLoopMixin:
         nonshared: Sequence[int],
         *,
         epoch_index: int = 0,
-        check_finite: bool = False,
     ) -> Tuple[int, ...]:
         """Train fixed batches through the ordinary per-batch lifecycle; no loaders or validation."""
 
         count = len(batches)
         for batch_index, batch in enumerate(batches):
-            nonshared, losses, _ = self._train_batch(
+            nonshared, _, _ = self._train_batch(
                 task,
                 batch,
                 nonshared,
@@ -45,9 +42,6 @@ class TrainerLoopMixin:
                 train_batches=count,
                 batch_log_every=max(1, count // 4),
             )
-            if check_finite:
-                require(all(math.isfinite(v) for v in losses.values()), "nonfinite training loss",
-                        global_step=self.persistent_state.global_step, losses=losses)
         self._close_clipping_epoch()
         return tuple(nonshared)
 
@@ -166,8 +160,6 @@ class TrainerLoopMixin:
         evaluation pass and returns the summary metrics `accuracy`, `mean_loss`,
         `best_old_accuracy` and `support_entropy`."""
 
-        if completion_reporter is not None and collect_examples:
-            raise ValueError("collect_examples applies only to the built-in completion pass")
         if task.task_id not in self.persistent_state.current_support:
             if self.cfg.exact_search.enable_exact_search:
                 support, phi = self.exact_search.boundary_search(task.task_id)

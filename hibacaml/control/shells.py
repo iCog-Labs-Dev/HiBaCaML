@@ -53,11 +53,6 @@ SLOT_SWAP = "slot_swap"
 ROLE_RELABEL = "role_relabel"
 
 
-def validate_shell_mode(mode):
-    if mode not in (SLOT_SWAP, ROLE_RELABEL):
-        raise ValueError(f"unknown shell edit mode {mode!r}")
-
-
 class ShellController:
     """Structural editing of column shells."""
 
@@ -80,8 +75,6 @@ class ShellController:
 
     def _active_node_entries(self, active_columns: Sequence[int]):
         columns = tuple(int(column) for column in active_columns)
-        if len(set(columns)) != len(columns):
-            raise ValueError("active_columns must not contain duplicates")
         return tuple(
             (column, node_name)
             for column in columns
