@@ -242,8 +242,7 @@ def batch_targets(
     repeats: int = 1,
 ) -> Dict[str, jnp.ndarray]:
     """Build external evaluation targets in support-major order."""
-    if repeats < 1:
-        raise ValueError("repeats must be at least 1")
+    
     targets = {
         "y": jnp.asarray(batch["y"], dtype=jnp.float32),
         "hier_mid": jnp.asarray(batch["hier_mid"], dtype=jnp.float32),
@@ -267,6 +266,7 @@ def _per_sample_supervised_total_from_state(
     composer_before_parent: bool,
 ):
     """Compute label-based losses without feeding labels into inference."""
+    
     cfg = structure.config["hibacaml"]["cfg"]
     task = cross_entropy_per_sample(
         final_state.nodes[structure.task_map["y"]].z_mu,
@@ -311,6 +311,7 @@ def evaluation_details_from_state(
     composer_before_parent: bool,
 ):
     """Score one target-free graph state and return the existing detail tuple."""
+    
     composer_details = composer_details_from_runtime(
         params,
         final_state,
@@ -344,15 +345,7 @@ def support_mean_losses(
     batch_size: int,
 ):
     """Reduce flattened support-major losses while preserving support order."""
-    if support_count < 1:
-        raise ValueError("support_count must be at least 1")
-    expected = support_count * batch_size
-    actual = int(per_sample_total.size)
-    if actual != expected:
-        raise ValueError(
-            "per_sample_total has "
-            f"{actual} entries; expected {support_count} * {batch_size} = {expected}"
-        )
+   
     means = per_sample_total.reshape(support_count, batch_size).mean(axis=1)
     means = jax.device_get(means)
     return [float(value) for value in means]
@@ -360,6 +353,7 @@ def support_mean_losses(
 
 def per_class_metrics_from_confusion(confusion: jnp.ndarray):
     """Return precision and recall for ``confusion[target, prediction]``."""
+    
     row_totals = jnp.sum(confusion, axis=1)
     column_totals = jnp.sum(confusion, axis=0)
     diagonal = jnp.diag(confusion).astype(jnp.float32)

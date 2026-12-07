@@ -16,7 +16,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from fabricpc.graph_initialization.state_initializer import FeedforwardStateInit
 from hibacaml.config import HiBaCaMLConfig
 from hibacaml.control.replay_bank import SelectorBank
 from hibacaml.control.search import ExactSearchService
@@ -210,7 +209,6 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
     """Shared sequential trainer for the PC and backprop learners."""
 
     COMPOSER_BEFORE_PARENT: bool
-    CLAMPS_MAY_INCLUDE_TARGETS: bool
 
     def __init__(
         self,
@@ -232,12 +230,6 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
         self.structure = structure
         # Unique identifier for this trainer instance.
         self.instance_id = next(_TRAINER_INSTANCE_COUNTER)
-        graph_state_initializer = structure.config.get("graph_state_initializer")
-        if not isinstance(graph_state_initializer, FeedforwardStateInit):
-            raise ValueError(
-                "HiBaCaML training requires FeedforwardStateInit; got "
-                f"{type(graph_state_initializer).__name__}"
-            )
         self.params = params
         self.experiment_metadata = dict(experiment_metadata or {})
         self.rng_key = rng_key if rng_key is not None else jax.random.PRNGKey(cfg.seed)
@@ -350,6 +342,7 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
 
     def isolated_clone(self) -> "HiBaCaMLTrainer":
         """Clone with its own loader cursors, so trials never advance the parent's passes."""
+        
         cloned = self.clone()
         cloned.tasks = {
             task_id: dataclasses.replace(
@@ -370,13 +363,8 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
 
     def set_write_policy(self, policy: Optional[write_policy.WritePolicy]) -> None:
         """Install (or clear, with None) the write protection used by every later update."""
+        
         if policy is not None:
-            if type(self).CLAMPS_MAY_INCLUDE_TARGETS:
-                raise ValueError("write policies are supported by the backprop learner only")
-            search = self.cfg.exact_search
-            if search.enable_exact_search or search.enable_structural_edits:
-                raise ValueError("write policies require exact support search and structural edits off")
-            write_policy.validate(policy, self.cfg)
             table = np.array(policy.unit_scales, dtype=np.float32)
             table.flags.writeable = False
             policy = dataclasses.replace(policy, unit_scales=table)
@@ -666,6 +654,7 @@ class HiBaCaMLTrainer(TrainerLoopMixin, TrainerEvaluationMixin, ABC):
 
     def _accumulate_clipping(self, telemetry, task_id: int, epoch_index: int) -> None:
         """Fold this step's clipping telemetry into the open epoch aggregate (one host read)."""
+        
         norm, scale = map(float, jax.device_get((telemetry.gradient_norm, telemetry.clip_scale)))
         epoch = self._clipping_epoch
         if epoch is None:

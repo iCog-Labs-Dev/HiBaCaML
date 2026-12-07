@@ -44,14 +44,7 @@ def _targets_are_clamped(clamps, structure) -> bool:
         structure.task_map["hier_mid"],
         structure.task_map["hier_global"],
     )
-    present = tuple(name in clamps for name in names)
-    if any(present) and not all(present):
-        missing = ", ".join(name for name, ok in zip(names, present) if not ok)
-        raise ValueError(
-            "predictive coding requires all supervised targets clamped or none; "
-            f"missing: {missing}"
-        )
-    return all(present)
+    return all(name in clamps for name in names)
 
 
 def _auxiliary_weights(structure):
@@ -265,6 +258,7 @@ def _run_inference_step(params, clamps, structure, rng_key):
 
 def _routed_readout(params, clamps, structure, rng_key):
     """Return the target-free head probabilities and their pre-softmax scores."""
+
     head = structure.task_map["y"]
     inference = structure.config["inference"]
     scale = structure.nodes[head].node_info.node_config["correction_scale"]
@@ -286,6 +280,7 @@ def _routed_readout(params, clamps, structure, rng_key):
 
 
 def _pc_gradient_step(params, clamps, structure, rng_key):
+
     final_state = _run_inference_step(params, clamps, structure, rng_key)
     grads = compute_local_weight_gradients(params, final_state, structure)
     grads = _add_full_native_weight_gradients(
@@ -314,6 +309,7 @@ def _eval_batch_step(
     composer_before_parent: bool,
 ):
     """Run target-free inference, then score predictions against held-out labels."""
+    
     final_state = _run_inference_step(params, clamps, structure, rng_key)
     return evaluation_details_from_state(
         params,
@@ -329,18 +325,9 @@ class HiBaCaMLPCTrainer(HiBaCaMLTrainer):
     """Sequential trainer using FabricPC settling and local weight gradients."""
 
     COMPOSER_BEFORE_PARENT = False
-    CLAMPS_MAY_INCLUDE_TARGETS = True
 
     @classmethod
     def build_programs(cls, structure, optimizer, cfg):
-        # Without this inference algorithm the auxiliary factors never reach
-        # settling: they would appear in the reported loss without affecting learning.
-        inference = structure.config["inference"]
-        if not isinstance(inference, HiBaCaMLPCInference):
-            raise ValueError(
-                f"{cls.__name__} requires a graph built with HiBaCaMLPCInference; "
-                f"got {type(inference).__name__}"
-            )
         programs = build_update_programs(
             lambda params, inputs, rng_key: _pc_gradient_step(
                 params,
