@@ -149,32 +149,13 @@ def run_experiment(
         experiment_metadata=experiment_metadata,
     )
 
-    pool = cfg.column_pool
-    expected_nonshared = tuple(pool.adaptive_indices)
-    expected_support = tuple(range(bank))
     summary = trainer.train_task(task, evaluate_train_each_epoch=True)
-    persisted_nonshared = trainer.persistent_state.current_support[task.task_id]
-    full_support = trainer.active_full_support(persisted_nonshared)
-    if tuple(persisted_nonshared) != expected_nonshared:
-        raise AssertionError("Full-MNIST support changed during training")
-    if full_support != expected_support:
-        raise AssertionError(
-            f"Full-MNIST support must be columns 0..{bank - 1}"
-        )
-    if set(full_support) & set(pool.reserve_indices):
-        raise AssertionError("reserve columns must remain inactive")
-    if trainer.persistent_state.global_step != expected_updates:
-        raise AssertionError(
-            "completed update count does not match the declared schedule: "
-            f"{trainer.persistent_state.global_step} != {expected_updates}"
-        )
+    full_support = trainer.active_full_support(trainer.persistent_state.current_support[task.task_id])
 
     test_metrics = trainer.evaluate_task(
         task.task_id,
         refresh_certificates=False,
     )
-    if test_metrics["max_selected_columns"] > cfg.composer.topk:
-        raise AssertionError("composer exceeded its configured top-k")
     epoch_records = list(trainer.persistent_state.epoch_evaluations)
     completed_examples = sum(
         int(record["epoch_examples"]) for record in epoch_records

@@ -1,10 +1,4 @@
-"""Shared experiment wiring for the HiBaCaML runners.
-
-Graph construction, parameter initialization, trainer (learner) selection, and run-root
-preparation are identical for every protocol (Split-/Full-MNIST and CIFAR-10);
-only the task set and the recorded metadata differ. Keeping them here means a
-runner is just a protocol description.
-"""
+"""Shared experiment wiring for the HiBaCaML runners."""
 
 from __future__ import annotations
 
@@ -19,14 +13,13 @@ from fabricpc.graph_initialization import initialize_params
 from fabricpc.graph_initialization.state_initializer import FeedforwardStateInit
 
 from hibacaml.config import HiBaCaMLConfig
-from hibacaml.reporting.integrity import IntegrityError, require, require_finite  # noqa: F401  (re-exported)
 from hibacaml.reporting.logger import log_progress
 from hibacaml.graph import create_hibacaml_structure
 from hibacaml.training import HiBaCaMLBackpropTrainer, HiBaCaMLPCTrainer
 from hibacaml.training.pc import HiBaCaMLPCInference
 from hibacaml.types import Task
 
-LEARNERS = ("pc", "backprop")
+LEARNERS = {"pc": HiBaCaMLPCTrainer, "backprop": HiBaCaMLBackpropTrainer}
 
 
 def prepare_run_root(
@@ -101,9 +94,6 @@ def build_trainer(
     shared_k_connectivity: str = "dense",
 ):
     """Build the graph, initialize parameters, and construct one runner."""
-    if learning not in LEARNERS:
-        raise ValueError(f"learning must be one of {LEARNERS}")
-
     # Both learners get the same graph. Backprop reaches it only through
     # feedforward_state, which never runs the inference algorithm, so carrying
     # the PC one costs it nothing.
@@ -122,10 +112,7 @@ def build_trainer(
     params = initialize_params(structure, jax.random.PRNGKey(cfg.seed))
     log_progress("parameter initialization complete", component="runner")
 
-    trainer_cls = (
-        HiBaCaMLBackpropTrainer if learning == "backprop" else HiBaCaMLPCTrainer
-    )
-    trainer = trainer_cls(
+    trainer = LEARNERS[learning](
         cfg,
         structure,
         params,
@@ -137,12 +124,6 @@ def build_trainer(
         f"trainer constructed class={type(trainer).__name__}", component="runner"
     )
     return structure, trainer
-
-
-def require_production_runtime() -> None:
-    """Production runs need a GPU backend with JIT enabled."""
-    require(jax.default_backend() == "gpu" and not jax.config.jax_disable_jit,
-            "production runs require a GPU backend with JIT enabled")
 
 
 def log_runtime() -> Dict[str, object]:
