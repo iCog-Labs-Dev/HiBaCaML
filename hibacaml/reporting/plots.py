@@ -29,6 +29,7 @@ def plot_accuracy_forgetting(
     title: str = "Accuracy And Forgetting",
 ) -> None:
     """Plot mean seen accuracy and mean forgetting curves across task boundaries."""
+
     if not mean_seen_accuracy and not mean_forgetting:
         return
 
@@ -175,6 +176,7 @@ def plot_confusion_matrix(
     title: str = "Official-test confusion",
 ) -> None:
     """Plot one target-by-prediction confusion matrix."""
+
     confusion = np.asarray(confusion_matrix)
     fig, axis = plt.subplots(figsize=(6, 5))
     image = axis.imshow(confusion, cmap="Blues")
@@ -192,6 +194,7 @@ def plot_composer_usage(
     output_path: Path,
 ) -> None:
     """Plot mean composer gate mass and selected fraction per column."""
+
     gate_mean = np.asarray(column_gate_mean)
     selection = np.asarray(column_selection_fraction)
     columns = np.arange(gate_mean.shape[0])
@@ -207,6 +210,7 @@ def plot_composer_usage(
 
 def plot_static_run(epoch_records, test_metrics, plots_dir: Path) -> None:
     """Write the three figures of a static (one-task) run."""
+
     plot_learning_curve(epoch_records, plots_dir / "learning_curve.png")
     plot_confusion_matrix(
         test_metrics["confusion_matrix"],
@@ -221,6 +225,7 @@ def plot_static_run(epoch_records, test_metrics, plots_dir: Path) -> None:
 
 def plot_sequential_run(results: Mapping, plots_dir: Path) -> None:
     """Generate accuracy, support, and swap-gain figures."""
+    
     plots_dir.mkdir(parents=True, exist_ok=True)
     plot_accuracy_forgetting(
         results["mean_seen_accuracy"],

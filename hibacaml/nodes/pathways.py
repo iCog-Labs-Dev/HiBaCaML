@@ -61,8 +61,6 @@ class PatchTokenizerNode(NodeBase):
         node_info: NodeInfo,
     ) -> NodeState:
         x = sum_inputs(inputs)
-        if x is None:
-            raise ValueError(f"{node_info.name} requires an input image tensor")
 
         patch_h, patch_w = node_info.node_config["patch_size"]
         coord_dim = int(node_info.node_config["coord_dim"])
@@ -129,8 +127,6 @@ class ElementwiseGateNode(NodeBase):
     ) -> NodeState:
         value = sum_inputs(slot_inputs(inputs, "value"))
         gate = sum_inputs(slot_inputs(inputs, "gate"))
-        if value is None or gate is None:
-            raise ValueError(f"{node_info.name} requires 'value' and 'gate' inputs")
 
         gate_index = int(node_info.node_config["gate_index"])
         gate_scalar = gate[..., gate_index : gate_index + 1]

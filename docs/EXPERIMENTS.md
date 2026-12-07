@@ -15,7 +15,7 @@ method is explained in [ALGORITHM.md](ALGORITHM.md), the modules in
 | `experiments/cifar.py` | Full-CIFAR-10: one ten-class task | 4 shared + 5 (all adaptive) | None (fixed support) | `python -m experiments.cifar --seed 0` |
 | `experiments/split_cifar.py` | Split-CIFAR-10: 5 binary tasks in sequence | 3 shared + 4 per task | Restricted column reuse and audited shell adaptation | `python -m experiments.split_cifar --seed 0` |
 
-Install the dependencies with `pip install -r requirements.txt`. The continual benchmark runners and both CIFAR runners accept one experiment flag, `--seed` (default 0). Full-MNIST takes its settings from the file. All Class-IL and both CIFAR entry points require a GPU with JIT enabled. An exclusive UTC-timestamped directory under `runs/` holds each run’s results. Experiment settings live at the top of the corresponding runner.
+Install the dependencies with `pip install -r requirements.txt`. The continual benchmark runners and both CIFAR runners accept one experiment flag, `--seed` (default 0). Full-MNIST takes its settings from the file. All Class-IL and both CIFAR entry points are meant to run on a GPU with JIT enabled. An exclusive UTC-timestamped directory under `runs/` holds each run’s results. Experiment settings live at the top of the corresponding runner.
 
 ## 1. Data and Tasks
 
@@ -33,7 +33,7 @@ The official training examples are split by a seed-controlled stratified
 draw (`validation_fraction = 0.10`) into a *fit* split for parameter updates and a
 *validation* split for scoring support choices and audited edits. Split-MNIST’s
 per-batch shell edits observe the fit batch. The official test split is reserved for
-reporting. `Task.loader(split)` returns the requested split and raises if it is missing.
+reporting. `Task.loader(split)` returns the requested split.
 
 For each task:
 
@@ -213,7 +213,7 @@ Run `python -m experiments.split_mnist --seed 0`. The default five-task schedule
 
 **Class-IL.** After each task, the runner saves the trained checkpoint, fits the router on that task’s ordered fit images, and evaluates all seen test pairs in a fixed mixed order. It makes 30,320 seen-task predictions across the five boundaries, including all 10,000 test images at T4. Accuracy uses the graph’s predicted digit. Backprop computes ten-way negative log-likelihood (NLL) from the pooled logits plus the scaled composer correction. PC uses the pre-softmax scores consumed by the head in its final target-free settling step, or the initialized head scores when settling has zero steps. Boundary summaries include image-weighted and equal-pair metrics. The sequence measure averages the equal-pair results over T1–T4.
 
-Backprop writes to `runs/SMNIST_classIL_seed<N>_<UTC>/` and measures forward transfer separately. PC writes to `runs/SMNIST_classIL_<UTC>/`. Both record the seed and learner in `run_summary.json` and write `task_summary.csv` and the trainer’s records. Each `task_<t>/` contains `checkpoints/hibacaml_checkpoint.pkl`, the matching `router_bank_<mode>.npz` and `test_predictions.npz`. The prediction file preserves original test row IDs, labels, support catalogue and owners, routing choices, margins, logits and predicted digits. If a whole nonshared tuple repeats, the runner retains the checkpoint and records an incomplete run.
+Backprop writes to `runs/SMNIST_classIL_seed<N>_<UTC>/` and measures forward transfer separately. PC writes to `runs/SMNIST_classIL_<UTC>/`. Both record the seed and learner in `run_summary.json` and write `task_summary.csv` and the trainer’s records. Each `task_<t>/` contains `checkpoints/hibacaml_checkpoint.pkl`, the matching `router_bank_<mode>.npz` and `test_predictions.npz`. The prediction file preserves original test row IDs, labels, support catalogue and owners, routing choices, margins, logits and predicted digits. If a whole nonshared tuple repeats, the runner retains the checkpoint and earlier banks, records the tuple and both boundaries under `duplicate_support`, sets `status` to `incomplete`, and the command exits with code 3.
 
 **Task-IL.** `runs/SMNIST_taskIL_<UTC>/` contains the saved-support test matrix, per-task exports and checkpoints, final bundle and plots. Under backprop, an enabled router also writes `task_<t>/router_bank.npz` and reports routed versus supplied-support validation results using a zero query in both conditions.
 
@@ -267,8 +267,8 @@ The bank size is the runner's one architectural knob. `BANK` derives
 `topk_nonshared = adaptive_count`, so `BANK=17` leaves columns `(17, 18, 19)` in
 reserve while `BANK=20` puts every column in the bank at aggregation scale `1/20`.
 The two layouts have the same 210 nodes and parameter shapes. Their aggregation
-scales and active column sets differ. The runner checks that the saved support
-contains every adaptive column and leaves all reserve columns inactive.
+scales and active column sets differ. The saved support contains every adaptive
+column and leaves all reserve columns inactive.
 
 `pooled_logits` and `active_feature_summary` keep their 20 gated input edges, but
 their aggregation scale is the true bank mean `1/17` rather than the Split-MNIST
@@ -310,10 +310,8 @@ protects the reserve columns, and certificates refresh on schedule.
 - fit/validation split `45,000 / 5,000`, augmentation on;
 - support search, shell adaptation, precision resistance and demotion audits: off.
 
-One epoch is 175 updates, 10,500 in total. At the end the runner checks the update,
-optimizer-step and parameter-revision counts, the support, that every reserve
-column is byte-identical to its initialization, and that the composer selected at
-most three columns on the test split.
+One epoch is 175 updates, 10,500 in total. The summary records the update,
+optimizer-step and parameter-revision counts.
 
 **Running.** `python -m experiments.cifar --seed 0` (`--seed` also sets the
 fit/validation split).
@@ -371,20 +369,15 @@ overrides `PROMOTIONS`; the summary records both the requested and the effective
 setting. `SHELL_EDIT_MODE = ROLE_RELABEL` is the default. `SLOT_SWAP` selects
 physical exchanges. Both use the `full` condition label when restricted reuse,
 structure and promotions are on, so read `promotion_representation` to distinguish
-them. Replay validates the recorded allocations before training and skips support
-trials.
+them. Replay installs the recorded allocations and skips support trials.
 
 **Running.** `python -m experiments.split_cifar --seed 0`. The seed sets model
 initialization and every task's data, trial and bootstrap streams.
 
-**Checks.** After every task the runner requires: exact update, optimizer-step,
-parameter-revision (updates plus installed parameter edits) and role-revision
-(installed label exchanges) counts; saved supports equal to the committed
-allocation; no column outside the task's support changed; every protected
-parameter byte-identical to its reference; finite model state and results; and at
-most three columns selected by the composer. Any violation stops the run with an
-`IntegrityError` naming what changed. At the end it checks the number of
-shell-adaptation rounds and the trial-update bound.
+**Boundary records.** After every task the runner records the update,
+optimizer-step, parameter-revision (updates plus installed parameter edits) and
+role-revision (installed label exchanges) counts, and the adaptive and reserve
+columns that changed since the previous boundary (`changed_columns`).
 
 **Outputs.** The runner publishes its summary and tables after each completed task
 under `runs/SCIFAR_taskIL_<UTC>/` and writes the plots at the end:

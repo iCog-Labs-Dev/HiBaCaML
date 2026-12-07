@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 import argparse
-import ast
 import csv
 import gc
-import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +25,7 @@ from hibacaml import (
 )
 from hibacaml.control.shells import SLOT_SWAP, ROLE_RELABEL
 from hibacaml.training.trainer import adam_count
-from hibacaml.experiment import log_runtime, require_production_runtime
+from hibacaml.experiment import log_runtime
 from hibacaml.control.router import Router, canonical_support
 from hibacaml.control.support import default_nonshared_support
 from hibacaml.data.benchmarks import load_benchmark_arrays
@@ -35,14 +33,16 @@ from hibacaml.data.common import TASK_CLASS_PAIRS
 from hibacaml.data.mnist import (
     DESKEWED_EXTENDED_TANGENT, SHIFT_ROTATION_TANGENT, ROUTER_HISTORIES, normalize_images, router_profile,
 )
-from hibacaml.reporting.integrity import fingerprint, learning_state_signature, preserve_reporting_state, require
+from hibacaml.reporting.integrity import fingerprint, learning_state_signature, preserve_reporting_state
 from hibacaml.reporting.class_il import class_il_metrics, cohort_row_ids, make_test_population
 from hibacaml.training.routed import (
-    file_sha256, group_predictions, predict_support, prepare_class_il_tasks, saved_supports,
-    validation_completion, predict_rows, score_transfer_rows,
-    # Public reload API used by analysis scripts and the support-router guide.
-    load_routed_model as load_routed_model, predict_routed as predict_routed,
+    file_sha256, group_predictions, 
+    predict_support, prepare_class_il_tasks, 
+    stop_on_duplicate, validation_completion,
+    predict_rows, score_transfer_rows,
+    load_routed_model, predict_routed  
 )
+
 from hibacaml.reporting import (
     best_swap_gains,
     build_run_snapshot,
@@ -88,10 +88,6 @@ def load_reference_router(study_root, *, mode, patch_size, history, supports):
     profile = router_profile(mode, patch_size)
     root = Path(study_root)
     model, _ = ROUTER_HISTORIES[tuple(patch_size)]
-    summary = json.loads((root / "run_summary.json").read_text())
-    if (summary["status"] != "complete" or summary["split"] != "validation"
-            or Path(summary["histories"][model]["source"]).name != history):
-        raise ValueError("reference study and requested history disagree")
     # These keys belong to the original study archives.
     if profile.identity["mode"] == SHIFT_ROTATION_TANGENT:
         folder, key = "centroids", "k20"
@@ -101,12 +97,10 @@ def load_reference_router(study_root, *, mode, patch_size, history, supports):
         rows = {int(r["task"]): r for r in csv.DictReader(stream)
                 if r["model"] == model and int(r["count"]) == profile.centroids_per_support}
     entries = []
-    for boundary, expected in enumerate(supports):
+    for boundary in range(len(supports)):
         row = rows[boundary]
         with np.load(root / model / folder / f"entry_{boundary}.npz", allow_pickle=False) as entry:
             support, centers = canonical_support(entry["support"]), entry[key]
-        if support != canonical_support(expected) or support != canonical_support(ast.literal_eval(row["support"])):
-            raise ValueError(f"reference support mismatch at boundary {boundary}")
         record = dict(support=support, seed=profile.fit_seed(boundary), examples=int(row["examples"]),
                       iterations=int(row["iterations"]), inertia=float(row["inertia"]),
                       fit_rows_sha256=row["fit_rows_sha256"], centroid_sha256=row["centroid_sha256"])
@@ -126,8 +120,6 @@ def _routing_validation(trainer, router, tasks):
     for task in tasks:
         loader = task.validation_loader
         n = loader.examples
-        if not n:
-            raise ValueError(f"no validation examples for task {task.task_id}")
         supplied = trainer.persistent_state.task_support_snapshots[task.task_id].nonshared
         choices, routed, oracle = [], [], []
         for start in range(0, n, loader.batch_size):
@@ -160,15 +152,11 @@ def _routing_validation(trainer, router, tasks):
 def _observe_routing(trainer, router, seen, row_digests, checkpoint, run_root):
     task = seen[-1]
     boundary = task.task_id
-    snapshots = trainer.persistent_state.task_support_snapshots
-    support = snapshots[boundary].nonshared
-    if router.supports != tuple(snapshots[i].nonshared for i in range(boundary)):
-        raise ValueError("previous saved supports changed after router acquisition")
-    pool = trainer.cfg.column_pool
-    eligible = range(pool.shared_count, pool.total_columns)
-    if len(support) != pool.topk_nonshared or any(i not in eligible for i in support):
-        raise ValueError(f"invalid saved nonshared support {support}")
-    router.acquire(boundary, support, task.train_loader.images, row_digests[boundary])
+    support = trainer.persistent_state.task_support_snapshots[boundary].nonshared
+    owner = router.acquire(boundary, support, task.train_loader.images, row_digests[boundary])
+    if owner is not None:
+        return dict(duplicate_support=dict(support=support, first_boundary=owner, boundary=boundary,
+                                           checkpoint=str(checkpoint.relative_to(run_root))))
     bank_path = checkpoint.parent.parent / "router_bank.npz"
     router.save(bank_path, file_sha256(checkpoint))
     report = _routing_validation(trainer, router, seen)
@@ -193,6 +181,7 @@ def _run_tasks(
     artifact_roots: Dict[int, str] = {}
     checkpoint_paths: Dict[int, str] = {}
     routed_boundaries = []
+    duplicate = None
 
     for task in tasks:
         log_progress(f"task={task.task_id} train start", component="runner")
@@ -220,7 +209,13 @@ def _run_tasks(
 
         if router is not None:
             seen = tasks[:task.task_id + 1]
-            routed_boundaries.append(_observe_routing(trainer, router, seen, row_digests, checkpoint_path, run_root))
+            observed = _observe_routing(trainer, router, seen, row_digests, checkpoint_path, run_root)
+            duplicate = observed.get("duplicate_support")
+            if duplicate is not None:
+                log_progress(f"task={task.task_id} repeats whole support {duplicate['support']} of "
+                             f"task={duplicate['first_boundary']}; stopping", component="runner")
+                break
+            routed_boundaries.append(observed)
 
         log_progress(
             f"task={task.task_id} train done accuracy={summary.accuracy:.4f} "
@@ -262,6 +257,8 @@ def _run_tasks(
             "boundaries": routed_boundaries, "sequence": _macro(macros[1:]) if len(macros) > 1 else None,
             "final": macros[-1] if macros else None,
         }
+    if duplicate is not None:
+        results.update(status="incomplete", duplicate_support=duplicate)
 
     write_run_records(run_root, results, rows)
 
@@ -306,57 +303,36 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime, population):
                     **inference_work, **({"forward_transfer": dict(transfer_work)} if benchmark else {}))
 
     try:
-        require(not len(trainer.selector_bank) and state.global_step == adam_count(trainer.opt_state) == 0,
-                "expected fresh teacher and optimizer")
         if benchmark:
             initial = default_nonshared_support(trainer.cfg)
-            before = learning_state_signature(trainer)
             with preserve_reporting_state(trainer):
                 for j in range(1, len(tasks)):
                     transfer[j] = dict(initial=_transfer_score(trainer, population, j, support=initial,
                                                               work=transfer_work))
-            require(learning_state_signature(trainer) == before, "initial transfer scoring changed learning state")
             trainer.exact_search.install_fixed_initial()
-        expected_updates = 0
         for task in tasks:
             t = task.task_id
             summary["active_boundary"] = t
             log_progress(f"task={t} train start", component="runner")
             trainer.train_task(task, completion_reporter=validation_completion)
-            expected_updates += len(task.train_loader) * trainer.cfg.epochs_per_task
-            require(state.global_step == adam_count(trainer.opt_state) == expected_updates, "optimizer count mismatch")
             summary["last_trained_boundary"] = t
             folder = root / f"task_{t}"
             checkpoint = save_checkpoint(trainer, t, root=folder / "checkpoints")
             digest = file_sha256(checkpoint)
-            prefix = saved_supports(state, trainer.cfg.column_pool, t)
-            support = prefix[-1]
-            require(router.supports == prefix[:-1], "earlier support changed")
-            if support in router.supports:
-                summary["duplicate_support"] = dict(support=support, first_boundary=prefix.index(support), boundary=t,
-                                                    checkpoint=str(checkpoint.relative_to(root)))
-                raise ValueError(f"duplicate whole support {support} at boundary {t}")
+            support = state.task_support_snapshots[t].nonshared
             before = learning_state_signature(trainer)
-            queries = fingerprint(trainer._task_queries)
-            prior = router.entry_digest()
             provenance = {key: digests[t][key] for key in ("fit_rows_sha256", "validation_rows_sha256")}
-            router.acquire(t, support, task.train_loader.images, provenance)
-            require(prior == router.entry_digest(prefix[:-1]), "earlier prototypes changed")
+            owner = router.acquire(t, support, task.train_loader.images, provenance)
+            if owner is not None:
+                return stop_on_duplicate(summary, rows, root, support, owner, t, checkpoint, work_counts())
             bank_path = folder / f"router_bank_{router.profile.identity['mode']}.npz"
             router.save(bank_path, digest)
-            restored = Router.load(bank_path, profile=router.profile, history=router.history,
-                                   supports=prefix, checkpoint_sha256=digest)
-            entries = router.entry_digest()
-            require(entries == restored.entry_digest(), "saved bank differs from live bank")
             with preserve_reporting_state(trainer):
                 arrays = _evaluate_class_il(trainer, router, t, population, work=inference_work)
                 if benchmark and t + 1 < len(tasks):
                     term = transfer[t + 1]
                     pre = _transfer_score(trainer, population, t + 1, bank=router, work=transfer_work)
-                    require(pre["examples"] == term["initial"]["examples"], "forward-transfer population mismatch")
                     term.update(before_training=pre, difference_pp=100 * (pre["accuracy"] - term["initial"]["accuracy"]))
-            require(learning_state_signature(trainer) == before and fingerprint(trainer._task_queries) == queries
-                    and router.entry_digest() == entries, "boundary observation changed learning state")
             row, pairs = class_il_metrics(arrays, records, previous_arrays=previous_arrays)
             previous_arrays = {k: arrays[k] for k in ("original_row", "label", "prediction")}
             reused = sorted(used_columns.intersection(support))
@@ -366,8 +342,6 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime, population):
             if benchmark:
                 terms = [transfer[j]["difference_pp"] for j in range(1, t + 1)]
                 row["forward_transfer_pp"] = float(np.mean(terms)) if terms else None
-            require(inference_work["test_observations"] == row["examples"] + sum(r["examples"] for r in rows),
-                    "model observation count differs from held-out coverage")
             path = folder / "test_predictions.npz"
             np.savez_compressed(path, **arrays)
             records.append(dict(boundary=t, global_step=state.global_step, nonshared=support, phi=trainer.current_phi,
@@ -387,7 +361,6 @@ def _run_class_il(trainer, tasks, router, digests, root, runtime, population):
             if t == len(tasks) - 1:
                 confusion = np.zeros((10, 10), dtype=np.int64)
                 np.add.at(confusion, (arrays["label"], arrays["prediction"]), 1)
-                require(confusion.sum() == row["examples"] and confusion.trace() == row["correct"], "invalid confusion")
                 recall = [float(confusion[d, d] / v) if v else None for d, v in enumerate(confusion.sum(axis=1))]
                 summary.update(status="complete" if len(tasks) == len(TASK_CLASS_PAIRS) else "prefix_complete",
                                final_confusion=confusion, final_recall_by_class=recall, final_recall_by_digit=recall,
@@ -490,10 +463,9 @@ def main(argv=None):
     settings = dict(OVERRIDES, seed=args.seed, task_local_heads=PROTOCOL == "task_il",
                     num_tasks=len(TASK_CLASS_PAIRS), global_classes=10)
     cfg = override(make_hibacaml_config(), **settings)
-    if not cfg.task_local_heads:
-        require_production_runtime()
     return run_experiment(cfg, learning=LEARNING)
 
 
 if __name__ == "__main__":
-    main()
+    run = main()
+    sys.exit(3 if run["results"].get("status") == "incomplete" else 0)

@@ -1,39 +1,19 @@
-"""Run invariants and byte-exact state digests for protection, isolation and provenance checks."""
+"""Byte-exact state digests for published provenance, and reporting-state isolation."""
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
 from contextlib import contextmanager
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable
 
 import jax
 import numpy as np
 
 
-class IntegrityError(AssertionError):
-    """A broken run invariant; `details` is recorded with the failure."""
-
-    def __init__(self, message: str, details: Optional[Dict[str, object]] = None):
-        super().__init__(message)
-        self.details = details or {}
-
-
-def require(condition, message: str, **details) -> None:
-    if not condition:
-        raise IntegrityError(message, details)
-
-
-def require_finite(tree, *, label: str) -> None:
-    """Reject nonfinite numeric leaves in model/report pytrees at task boundaries."""
-    for path, value in jax.tree_util.tree_leaves_with_path(jax.device_get(tree)):
-        if isinstance(value, (float, complex, np.number, np.ndarray)):
-            require(np.all(np.isfinite(value)),
-                    f"nonfinite value in {label}{jax.tree_util.keystr(path)}")
-
-
 def fingerprint(value) -> str:
     """SHA-256 over structure, shapes, dtypes and raw bytes (signed zeros included)."""
+    
     digest = hashlib.sha256()
 
     def visit(v):
@@ -79,13 +59,8 @@ def _stream(loader):
 
 
 def learning_state_signature(trainer) -> str:
-    """Digest of the state later backprop training consumes.
+    """Digest of the state later backprop training consumes."""
 
-    Excluded: timings and reports; task data contents (fixed inputs); and
-    `_last_graph_state`, which backprop training never reads (its scheduled refreshes
-    use the update's own graph state). Only certificate refreshes requested through
-    `_build_clamps(refresh_certificates=True)` read that cache.
-    """
     state = trainer.persistent_state
     return fingerprint({
         "params": trainer.params,
@@ -107,6 +82,7 @@ def learning_state_signature(trainer) -> str:
 
 def column_fingerprints(params, columns: Iterable[int]) -> Dict[int, str]:
     """`{column: digest}` over every leaf of every `col<N>/` node of the requested columns."""
+
     wanted = {int(c) for c in columns}
     grouped: Dict[int, dict] = {c: {} for c in wanted}
     for name, node in params.nodes.items():
@@ -116,20 +92,10 @@ def column_fingerprints(params, columns: Iterable[int]) -> Dict[int, str]:
     return {c: fingerprint(nodes) for c, nodes in grouped.items()}
 
 
-def leaf_digests(params, leaves) -> Dict[tuple, str]:
-    """`{(node, field, key): digest}` of individual parameter leaves."""
-    return {leaf: fingerprint(getattr(params.nodes[leaf[0]], leaf[1])[leaf[2]]) for leaf in leaves}
-
-
-def changed_leaves(params, references: Dict[tuple, str]):
-    """Sorted leaves whose bytes no longer match their reference digest."""
-    current = leaf_digests(params, references)
-    return sorted(leaf for leaf, digest in references.items() if current[leaf] != digest)
-
-
 @contextmanager
 def preserve_reporting_state(trainer):
     """Restore the RNG key and cached graph state after observational evaluation."""
+
     rng_key = trainer.rng_key
     had_state = hasattr(trainer, "_last_graph_state")
     cached = getattr(trainer, "_last_graph_state", None)

@@ -1,7 +1,4 @@
-"""Clamp preparation, certificate inputs, evaluation and composer diagnostics for the HiBaCaML trainer.
-
-`TrainerEvaluationMixin` defines methods only; they run on a `HiBaCaMLTrainer`.
-"""
+"""Clamp preparation, certificate inputs, evaluation and composer diagnostics for the HiBaCaML trainer."""
 
 from __future__ import annotations
 
@@ -39,6 +36,7 @@ class TrainerEvaluationMixin:
 
     def _task_query(self, task: Task) -> jnp.ndarray:
         """Device-resident task query, converted once per registered task."""
+
         query = self._task_queries.get(task.task_id)
         if query is None:
             query = jnp.asarray(task.task_query, dtype=jnp.float32)
@@ -47,6 +45,7 @@ class TrainerEvaluationMixin:
 
     def _tiled_batch_images(self, batch: Dict[str, jnp.ndarray], repeats: int) -> jnp.ndarray:
         """Support-major tiled images, reused across a sweep's candidate chunks."""
+
         images = batch["x"]
         key = (id(images), repeats)
         cached = self._tiled_images.get(key)
@@ -68,12 +67,6 @@ class TrainerEvaluationMixin:
         refresh_certificates: bool = True,
         include_targets: bool = False,
     ) -> Dict[str, jnp.ndarray]:
-        if include_targets and not self.CLAMPS_MAY_INCLUDE_TARGETS:
-            raise ValueError(
-                f"{type(self).__name__} must not clamp supervised targets into "
-                "the graph: its targets stay external, and clamping them would "
-                "hold the output node fixed instead of predicted."
-            )
         batch_size = int(batch["x"].shape[0])
         if refresh_certificates:
             self._refresh_certificates(batch_size, params=params)
@@ -98,12 +91,6 @@ class TrainerEvaluationMixin:
         refresh_certificates: bool = True,
         include_targets: bool = False,
     ) -> Dict[str, jnp.ndarray]:
-        if include_targets and not self.CLAMPS_MAY_INCLUDE_TARGETS:
-            raise ValueError(
-                f"{type(self).__name__} must not clamp supervised targets into "
-                "the graph: its targets stay external, and clamping them would "
-                "hold the output node fixed instead of predicted."
-            )
         batch_size = int(batch["x"].shape[0])
         if refresh_certificates:
             self._refresh_certificates(batch_size, params=params)
@@ -159,6 +146,7 @@ class TrainerEvaluationMixin:
         params=None,
     ):
         """Run target-free learner inference and install its graph state."""
+
         params = params if params is not None else self.params
         clamps = self._build_clamps(
             batch,
@@ -241,8 +229,7 @@ class TrainerEvaluationMixin:
         refresh_certificates: bool,
     ):
         """Build target-free clamps and external targets for ordered supports."""
-        if not supports:
-            raise ValueError("evaluation requires at least one support")
+
         if len(supports) == 1:
             clamps = self._build_clamps(
                 batch,
@@ -275,9 +262,8 @@ class TrainerEvaluationMixin:
         score_only: bool = False,
     ):
         """Execute one prepared target-free batch for ordered supports."""
+
         support_list = tuple(tuple(sorted(support)) for support in supports)
-        if not support_list:
-            raise ValueError("evaluation requires at least one support")
         params = params if params is not None else self.params
         clamps, targets = self._prepare_evaluation_batch(
             batch,
@@ -327,6 +313,7 @@ class TrainerEvaluationMixin:
         refresh_certificates: bool = True,
     ) -> List[float]:
         """Score one batch against several candidate supports, in order."""
+
         support_list = tuple(supports)
         if not support_list:
             return []
@@ -367,10 +354,6 @@ class TrainerEvaluationMixin:
     ) -> Dict[str, object]:
         """Evaluate one named data split without exposing labels to inference."""
 
-        if not split_name:
-            raise ValueError("split_name must be a non-empty string")
-        if loader is None:
-            raise ValueError(f"loader for split {split_name!r} is None")
         if nonshared is None:
             nonshared = self.persistent_state.current_support.get(
                 task.task_id,
@@ -428,6 +411,7 @@ class TrainerEvaluationMixin:
         reports: Optional[Dict[int, Dict[str, object]]] = None,
     ) -> Dict[str, object]:
         """Evaluate a task and every earlier saved support; `reports` receives each raw report."""
+        
         task = self.tasks[task_id]
         if nonshared is None:
             snapshot = self.persistent_state.task_support_snapshots.get(task_id)

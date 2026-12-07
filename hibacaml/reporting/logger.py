@@ -24,6 +24,7 @@ _configured = False
 
 def rss_mb() -> float | None:
     """Return peak resident set size in MiB with platform-correct units."""
+
     if resource is None:
         return None
     try:
@@ -37,12 +38,8 @@ def rss_mb() -> float | None:
 
 @contextlib.contextmanager
 def rollout_logging():
-    """Demote progress lines to DEBUG while a rollout clone is running.
+    """Demote progress lines to DEBUG while a rollout clone is running."""
 
-    Rollout trials re-run training on a clone, so their progress lines are
-    repetitive and vastly outnumber the parent's. They stay recoverable with
-    `logging.getLogger("hibacaml").setLevel(logging.DEBUG)`.
-    """
     token = _ROLLOUT_DEPTH.set(_ROLLOUT_DEPTH.get() + 1)
     try:
         yield
@@ -64,6 +61,7 @@ class _ContextFilter(logging.Filter):
 
 def _configure() -> None:
     """Attach handlers to the `hibacaml` logger once. Never touches the root."""
+    
     global _configured
     if _configured:
         return

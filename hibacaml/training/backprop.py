@@ -24,6 +24,7 @@ from hibacaml.training.trainer import (
 
 
 def _bp_loss_components(params, final_state, targets, clamps, structure, cfg):
+
     output_name = structure.task_map["y"]
     hier_mid_name = structure.task_map["hier_mid"]
     hier_global_name = structure.task_map["hier_global"]
@@ -74,6 +75,7 @@ def _bp_loss_components(params, final_state, targets, clamps, structure, cfg):
 
 
 def _bp_gradient_step(params, inputs, structure, cfg, rng_key):
+
     clamps = inputs["clamps"]
     targets = inputs["targets"]
     batch_size = next(iter(clamps.values())).shape[0]
@@ -114,6 +116,7 @@ def _bp_gradient_step(params, inputs, structure, cfg, rng_key):
 
 
 def _bp_inference_step(params, clamps, structure, rng_key):
+
     batch_size = next(iter(clamps.values())).shape[0]
     return initialize_graph_state(
         structure,
@@ -133,6 +136,7 @@ def _bp_evaluation_step(
     *,
     composer_before_parent,
 ):
+    
     final_state = _bp_inference_step(params, clamps, structure, rng_key)
     return evaluation_details_from_state(
         params,
@@ -148,10 +152,10 @@ class HiBaCaMLBackpropTrainer(HiBaCaMLTrainer):
     """End-to-end autodiff learner that preserves HiBaCaML control semantics."""
 
     COMPOSER_BEFORE_PARENT = True
-    CLAMPS_MAY_INCLUDE_TARGETS = False
 
     @classmethod
     def build_programs(cls, structure, optimizer, cfg):
+
         programs = build_update_programs(
             lambda params, inputs, rng_key: _bp_gradient_step(
                 params,
@@ -191,6 +195,7 @@ class HiBaCaMLBackpropTrainer(HiBaCaMLTrainer):
         task,
         nonshared: Sequence[int],
     ) -> Dict[str, object]:
+        
         # Targets stay outside the graph; without certificate refresh, clamps are
         # parameter-independent and can be built outside `_gradients`.
         inputs = {
@@ -207,6 +212,7 @@ class HiBaCaMLBackpropTrainer(HiBaCaMLTrainer):
         return inputs
 
     def _gradients(self, params, inputs, rng_key):
+        
         return _bp_gradient_step(
             params,
             inputs,

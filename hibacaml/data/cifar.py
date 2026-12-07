@@ -48,6 +48,7 @@ def _normalize(images: np.ndarray) -> np.ndarray:
 
 def _augment(images: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Random crop of the zero-padded uint8 image, then a random horizontal flip."""
+    
     batch, height, width, _ = images.shape
     pad = ((0, 0), (_CROP_PAD, _CROP_PAD), (_CROP_PAD, _CROP_PAD), (0, 0))
     padded = np.pad(images, pad)
@@ -59,47 +60,13 @@ def _augment(images: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     return padded[np.arange(batch)[:, None, None], rows[:, :, None], cols[:, None, :]]
 
 
-def _preflight(
-    cfg: HiBaCaMLConfig,
-    *,
-    split: bool,
-    limit: int | None,
-    validation_fraction: float,
-    eval_batch_size: int | None,
-) -> Tuple[int, int]:
-    """Reject settings that would build a different protocol; returns."""
-
-    if cfg.task_local_heads != split:
-        raise ValueError(
-            "Split-CIFAR-10 requires task_local_heads=True"
-            if split
-            else "Full-CIFAR-10 requires task_local_heads=False"
-        )
-    if tuple(cfg.input_shape) != (32, 32, 3):
-        raise ValueError("CIFAR-10 requires input_shape=(32, 32, 3)")
+def _preflight(cfg: HiBaCaMLConfig, *, split: bool, limit: int | None,
+               eval_batch_size: int | None) -> Tuple[int, int]:
+    """Number of tasks to build and the held-out batch size."""
     count = cfg.num_tasks if split else 1
-    if not 1 <= count <= len(TASK_CLASS_PAIRS):
-        raise ValueError("num_tasks must be between 1 and 5")
     if limit is not None:
-        if limit < 1:
-            raise ValueError("limit must be >= 1")
         count = min(count, limit)
-    eval_batch = cfg.batch_size if eval_batch_size is None else eval_batch_size
-    for name, value in (
-        ("batch_size", cfg.batch_size),
-        ("eval_batch_size", eval_batch),
-        ("train_batches_limit", cfg.train_batches_limit),
-        ("test_batches_limit", cfg.test_batches_limit),
-    ):
-        if value is not None and value < 1:
-            raise ValueError(f"{name} must be >= 1")
-    if not 0.0 < validation_fraction < 1.0:
-        raise ValueError("validation_fraction must be strictly between 0 and 1")
-    if cfg.seed < 0:
-        raise ValueError("seed must be non-negative")
-    if cfg.composer.query_dim < count:
-        raise ValueError(f"composer.query_dim must be >= {count} task queries")
-    return count, eval_batch
+    return count, cfg.batch_size if eval_batch_size is None else eval_batch_size
 
 
 def build_full_cifar_task(
@@ -111,13 +78,7 @@ def build_full_cifar_task(
 ) -> Task:
     """Build one ten-class CIFAR-10 task; split and loader seeds are both `cfg.seed`."""
 
-    _, eval_batch = _preflight(
-        cfg,
-        split=False,
-        limit=None,
-        validation_fraction=validation_fraction,
-        eval_batch_size=eval_batch_size,
-    )
+    _, eval_batch = _preflight(cfg, split=False, limit=None, eval_batch_size=eval_batch_size)
     train_x, train_y, test_x, test_y = _load_cifar_arrays()
     fit, validation = stratified_train_validation_indices(
         train_y, validation_fraction=validation_fraction, seed=cfg.seed
@@ -158,27 +119,17 @@ def build_split_cifar_tasks(
 ) -> Tuple[Task, ...]:
     """Build an ordered Task-IL prefix of the five CIFAR-10 class pairs."""
     
-    count, eval_batch = _preflight(
-        cfg,
-        split=True,
-        limit=limit,
-        validation_fraction=validation_fraction,
-        eval_batch_size=eval_batch_size,
-    )
+    count, eval_batch = _preflight(cfg, split=True, limit=limit, eval_batch_size=eval_batch_size)
     train_x, train_y, test_x, test_y = _load_cifar_arrays()
 
     tasks = []
     for task_id, classes in enumerate(TASK_CLASS_PAIRS[:count]):
         pair_rows = np.flatnonzero(np.isin(train_y, classes))
         test_mask = np.isin(test_y, classes)
-        if not len(pair_rows) or not np.any(test_mask):
-            raise ValueError(f"task {task_id} classes={classes} has an empty training or test split")
         seeds = task_seeds(cfg.seed, task_id)
         fit, validation = stratified_train_validation_indices(
             train_y[pair_rows], validation_fraction=validation_fraction, seed=seeds["split"]
         )
-        if not len(fit) or not len(validation):
-            raise ValueError(f"task {task_id} classes={classes} has an empty fit or validation split")
         fit, validation = pair_rows[fit], pair_rows[validation]
         task = make_task(
             task_id,

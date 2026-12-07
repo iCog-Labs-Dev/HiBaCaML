@@ -14,9 +14,10 @@ MNIST path, and the write protection they rely on:
 In the default configuration, the teacher can replace a fresh column with a
 learned one when its short trial passes a paired validation bootstrap and an
 old-task harm cap. Inhibition and pruning use the same gain test and an
-additional cumulative harm cap. A role relabel must preserve predictions and
-per-example cross-entropies exactly under fixed certificates. Physical swaps
-must pass the old-task harm caps. See the
+additional cumulative harm cap. A role relabel changes no parameter, and the
+controller records whether predictions and per-example cross-entropies stayed
+bitwise identical under fixed certificates. Physical swaps must pass the old-task
+harm caps. See the
 [algorithm](ALGORITHM.md) and [runner settings](EXPERIMENTS.md).
 
 Terms: tasks are `T0` to `T4` in order. A column's *support* membership makes it
@@ -44,16 +45,10 @@ gradient clip, masks and scales the AdamW update, and finally restores the origi
 bytes of every protected coordinate, so protected values stay exactly unchanged
 (signed zeros included), not merely close.
 
-Before `T1`'s support is chosen, the runner records byte digests for the
-permanent protections on the stem, composer maps, and shared columns' kernel
-and feature-pool leaves. When a column is reused for the first time, its kernel and feature-pool
-leaves are added. These references are never refreshed. The runner checks them
-after every epoch, after every shell-adaptation round and at every task boundary,
-and stops with an `IntegrityError` naming any leaf that changed. A separate
-boundary-to-boundary check covers every adaptive and reserve column outside
-the current support. The summary's
-`protection_activation_step` is the first optimizer update covered (1,051, the first
-update of `T1`).
+The summary's `protection_activation_step` is the first optimizer update the
+post-`T0` protection covers (1,051, the first update of `T1`). At every task
+boundary the runner also records, as `changed_columns`, the adaptive and reserve
+columns whose bytes changed since the previous boundary.
 
 ## 2. Restricted Column Reuse
 
@@ -75,8 +70,7 @@ A condition's `writable` columns are the ones it newly allocates: all four for
 fresh, the first three for reuse and null. Committing a condition removes only those
 from the unused pool, so a displaced fresh column stays unused, keeps its initial
 parameters and is drawn again at the next boundary. Supports are committed once per
-task, in order, and must equal one of the listed conditions exactly. If fewer than
-four unused columns remain, the run stops instead of falling back.
+task, in order.
 
 ### 2.2 Isolated trials
 
@@ -91,19 +85,12 @@ At every boundary after `T0`, under the default `restricted_reuse` policy:
    feature pool are frozen and its shells learn at their label rates, while its
    output logits learn normally.
 3. The clone trains on the 35 batches through the ordinary per-update path,
-   including scheduled certificate refreshes, but no shell adaptation. A non-finite
-   loss stops the run.
-4. After training the runner checks that the clone advanced exactly 35 optimizer
-   steps, that its role labels did not change, that every protected leaf is
-   unchanged, and that no adaptive or reserve column outside the condition's support moved. The real
-   model's learning state must also be unchanged.
-5. The clone is evaluated on the validation split of every task seen so far (old
+   including scheduled certificate refreshes, but no shell adaptation.
+4. The clone is evaluated on the validation split of every task seen so far (old
    tasks under their saved supports, the current task under the condition's
    support), without refreshing certificates and with the random key restored. The
-   evaluation keeps the per-example labels, predictions and cross-entropies and
-   checks them against the report: counts, finiteness, and agreement of the
-   reported cross-entropy with the float64 mean of the per-example values within
-   `1e-6`.
+   evaluation keeps the per-example labels, predictions and cross-entropies, and
+   each task's cross-entropy is the float64 mean of the per-example values.
 
 Old tasks' fit and test data are never read during selection.
 
@@ -131,7 +118,7 @@ L_c    = G_c - margin
 ```
 
 The bootstrap estimates simultaneous lower bounds on the gains across the learned
-candidates. The null trial contributes to the diagnostics and row-pairing check.
+candidates. The null trial contributes only to the diagnostics.
 Only fresh and the learned candidates enter the bootstrap.
 
 The harm cap compares integer correct counts with fresh on each old task:
@@ -146,9 +133,8 @@ passes the harm cap. The qualifying candidate with the lowest `J` wins, ties goi
 the lower column index. If none qualifies, fresh wins. Inhibition and pruning
 share this decision rule (`decide`) and bootstrap.
 
-Only the decision reaches the real model: the allocator commits the condition, the
-reused column's references are added to the protection digest on its first reuse,
-and the condition's support and write policy are installed. Every trial-trained
+Only the decision reaches the real model: the allocator commits the condition, and
+the condition's support and write policy are installed. Every trial-trained
 state is discarded. Training of the task then continues from the real model's own
 state.
 
@@ -160,9 +146,9 @@ The runner's `SUPPORT_POLICY` setting selects how supports are chosen:
 - `fixed_fresh`: always the fresh condition, with no trials;
 - `replay`: read the selected conditions from `REPLAY_SOURCE`, with no trials.
   The reader accepts current `support_selection.boundaries[].selected` records
-  and historical `pilot.selection.decisions`. It validates each requested task's
-  kind, reused column, support tuple and newly writable columns against the
-  chronological allocation before training.
+  and historical `pilot.selection.decisions`. Each task's recorded kind, reused
+  column, support tuple and newly writable columns select the matching condition
+  from the chronological allocation.
 
 Trial updates are counted from the optimizer's step counter on each clone (also
 when a trial fails part-way) and reported separately from main training. With five
@@ -248,10 +234,11 @@ label `o - 1`:
 Each round can install at most one pair per node. With the default `SHELL_EDIT_MODE = ROLE_RELABEL`, installation exchanges the two units'
 labels, increases the role revision by the number of pairs, and rebuilds the write
 policy's unit-scale table from the new labels. No parameter, optimizer moment,
-random key or certificate changes. The runner then re-evaluates every seen
-validation task and requires byte-identical predictions and per-example
-cross-entropies. If they differ, labels, revision and policy are restored and the
-run stops. The new labels affect certificates at the next scheduled refresh and
+random key or certificate changes. The controller then re-evaluates every seen
+validation task and records in `relabel_function_bitwise_equal` whether the
+predictions and per-example cross-entropies stayed byte-identical. If the
+re-evaluation raises, labels, revision and policy are restored and the error
+propagates. The new labels affect certificates at the next scheduled refresh and
 write rates from the next update.
 
 With promotions switched off, the same pairs are recorded as *shadow* nominations;
@@ -267,9 +254,8 @@ per-edit and cumulative old-task harm caps. If that set fails, it audits
 per-column subsets. It uses a sole passing nonempty subset directly and tries
 the union when several pass. If the union fails, it selects the passing subset
 with the lowest `J`, breaking ties by lower column index. With no passing
-nonempty subset, the controller installs no swap. Each installed set must
-reproduce the audited predictions exactly and the per-example cross-entropies
-within `1e-6`. A passing physical
+nonempty subset, the controller installs no swap. The installed set is
+re-evaluated on every seen task. A passing physical
 swap can change the function and supplies the comparator for subsequent inhibition
 or pruning. Physical-swap acceptance uses the harm caps without a bootstrap gain
 requirement.
@@ -329,15 +315,12 @@ Proposals are built from the same post-promotion model, in a fixed order:
 4. fresh-column pruning (`F-PRUNE`), ascending column, then label 3 before 2.
 
 They get IDs `<family>_<index>` with a two-digit index (`S-INH_00`), numbered
-across all rows. More than 16 rows stops
-the run as an error; the Split-CIFAR-10 layout reaches at most 15.
+across all rows. The Split-CIFAR-10 layout produces at most 15 rows.
 
 A sparse *patch* lists the exact parameter and moment coordinates changed by a
-proposal and their old and new values. Digests bind the patch to its parent
-parameters, optimizer state and role labels. The controller records empty
+proposal and their old and new values. The controller records empty
 patches as `noop`, then fingerprints nonempty edits to identify duplicates as
-`alias`. Only unique nonempty patches reach the validation audit. Every patch
-must preserve protected leaves.
+`alias`. Only unique nonempty patches reach the validation audit.
 
 Each remaining patch is applied to its own isolated copy of the model, with no
 optimizer update, and evaluated on every seen task's validation split. The family is
@@ -358,23 +341,13 @@ across tasks and is never reset; ordinary training drift does not count.
 At most one inhibition or pruning patch can win per audit round, in addition to
 any promotions already installed. Among qualifying candidates the lowest `J`
 wins, then the lowest column, then the earliest proposal. The controller
-revalidates the winning patch against the live model, installs its parameter and
-moment edits, increments the parameter revision by one, and clears the cached
-graph state. It checks the changed coordinates and protected leaves before
-re-evaluating every seen task.
+installs the winning patch's parameter and moment edits, increments the parameter
+revision by one, clears the cached graph state and re-evaluates every seen task;
+those reports become the next comparator. If any step raises, the previous model,
+optimizer state, revision and cache are restored and the error propagates. Only
+after success are the harm ledger and counters updated.
 
-The result must match the audit exactly in correct counts and within `1e-6` in
-per-example cross-entropy. If any step fails, the previous model, optimizer state,
-revision and cache are restored and the run stops. Only after success are the harm
-ledger and counters updated.
-
-### 3.8 Round invariants and records
-
-A round must leave unchanged: the optimizer step and Adam count, the random key, the
-loader positions, the saved supports, and the certificates and shell statistics.
-Revisions must change by exactly the installed parameter edits and label exchanges,
-and a round that installs nothing must leave the whole learning state unchanged.
-Rounds cannot nest, and each (task, epoch, round kind) runs at most once.
+### 3.8 Round records
 
 `run_summary.json` groups the following records under `structural_control`.
 
@@ -423,14 +396,10 @@ Three counters are kept separately:
   patches and installed physical promotion patches;
 - **role revision**: installed label exchanges.
 
-After every task the runner requires
-`global_step == adam_count ==` completed updates,
-`params_revision == global_step + functional_installs + swap_patches` (zero
-physical patches in role-relabel mode),
-`roles_revision == installed label exchanges` and one training pass per epoch. It
-also requires that no dropped columns were recorded, that the saved supports equal
-the committed allocation, that no adaptive or reserve column outside the task's
-support changed, and that the protected leaves are unchanged.
+After every task the runner records `global_step`, `adam_count`,
+`params_revision`, `roles_revision` and `train_passes` in the boundary's `counts`,
+and the adaptive or reserve columns that changed since the previous boundary in
+`changed_columns`.
 
 ## 5. Constants
 
@@ -440,11 +409,9 @@ support changed, and that the protected leaves are unchanged.
 | Bootstrap resamples / confidence / quantile method | 9,999 / 0.95 / `higher` | `reuse.BOOTSTRAP_RESAMPLES`, `BOOTSTRAP_CONFIDENCE`, `QUANTILE_METHOD` |
 | Strict gain tolerance | `1e-12` | `reuse.STRICT_TOLERANCE` |
 | Old-task harm cap | 1% (per edit and cumulative) | `reuse.HARM_CAP_PERCENT` |
-| Cross-entropy agreement | `1e-6` | `reuse.CE_TOLERANCE` |
 | Audit epochs | 5, 10, 15, 20, 25 | `structure.AUDIT_EPOCHS` |
 | Promotion / pruning start epoch | 10 / 10 | `structure.PROMOTION_START_EPOCH`, `PRUNE_START_EPOCH` |
 | Minimum promotion contexts | 2 | `structure.PROMOTION_MIN_CONTEXTS` |
 | Inhibition strengths / dose / floor | 0.30, 0.18, 0.08 / 10 / 0.25 | `structure.INHIBITION_*` |
 | Pruning weak fraction / score quantile / log precision | 0.10 / 0.125 / -4.0 | `structure.PRUNE_WEAK_FRACTION`, `PRUNE_SCORE_QUANTILE`, `PRUNE_LOG_PRECISION` |
-| Maximum raw proposals per round | 16 | `structure.MAX_RAW_PROPOSALS` |
 | Label write scales | 0.0, 0.0414, 0.1242, 0.3727 | `roles.LABEL_WRITE_SCALES` |

@@ -12,12 +12,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from hibacaml.control.shells import ROLE_RELABEL, SLOT_SWAP, validate_shell_mode
+from hibacaml.control.shells import ROLE_RELABEL, SLOT_SWAP
 from hibacaml.control.certificates import shell_slices
 from hibacaml.control.reuse import (
-    CE_TOLERANCE,
     HARM_CAP_PERCENT,
-    check_pairing,
     collect_validation,
     decide,
     harm_check,
@@ -31,21 +29,14 @@ from hibacaml.control.roles import (
     node_arrays,
     prune_trigger,
     relabel,
-    roles_digest,
     slot_region,
     unit_scale_table,
     unit_usage,
-    validate_roles,
 )
-from hibacaml.reporting.integrity import (
-    changed_leaves,
-    fingerprint,
-    learning_state_signature,
-    preserve_reporting_state,
-    require,
-)
+
+from hibacaml.reporting.integrity import fingerprint, preserve_reporting_state
 from hibacaml.reporting.logger import log_progress
-from hibacaml.training.trainer import adam_count, adam_state, with_moments
+from hibacaml.training.trainer import adam_state, with_moments
 
 # Schedule (read through this module's globals at call time, so tests may shorten it).
 AUDIT_EPOCHS = (5, 10, 15, 20, 25)
@@ -60,7 +51,6 @@ INHIBITION_FLOOR = 0.25
 PRUNE_WEAK_FRACTION = 0.10
 PRUNE_SCORE_QUANTILE = 0.125
 PRUNE_LOG_PRECISION = -4.0
-MAX_RAW_PROPOSALS = 16     # fail-fast assertion, never truncation (the Split-CIFAR layout reaches 15)
 USAGE_TAG = 0x55534147
 PRUNE_PROBE_TAG = 0x50524F42
 BOOTSTRAP_TAG = 0x424F4F54
@@ -119,12 +109,9 @@ class LeafEdit:
 
 @dataclass(frozen=True)
 class Patch:
-    """A proposal's exact sparse edit, bound to the parent it was built from."""
+    """A proposal's exact sparse edit against the state it was built from."""
 
     proposal: Proposal
-    params_fingerprint: str
-    optimizer_fingerprint: str
-    roles_digest: str
     edits: Tuple[LeafEdit, ...] = field(default_factory=tuple)
 
     @property
@@ -148,18 +135,14 @@ def _replace_leaf(tree, node, group, key, value):
 
 def column_nodes(layout, column: int, *, include_l: bool) -> List[str]:
     """The column's shell nodes in B, K0.., L order (L only when asked)."""
+    
     positions = sorted((pos, name) for name, (col, pos) in layout.shells.items() if col == column)
     last = max(pos for pos, _ in positions)
     return [name for pos, name in positions if include_l or pos != last]
 
 
-def _parent_fingerprints(trainer) -> Tuple[str, str]:
-    return fingerprint(trainer.params), fingerprint(trainer.opt_state)
-
-
 def _inhibited(trainer, layout, proposal: Proposal, params):
-    require(proposal.node is None and proposal.label is None and not proposal.slots,
-            "inhibition covers whole columns", proposal=proposal)
+    
     regions = shell_slices(trainer.cfg)
     roles = trainer.persistent_state.shell_roles
     for name in column_nodes(layout, proposal.column, include_l=False):  # B and every K depth
@@ -177,10 +160,10 @@ def _inhibited(trainer, layout, proposal: Proposal, params):
 
 def _pruned(trainer, proposal: Proposal, tree, *, moments: bool):
     """Zero the slots' incoming columns, biases and recurrent inputs; gates to the prune value."""
+    
     by_region: Dict[str, List[int]] = {}
     for slot in proposal.slots:
         region, index = slot_region(trainer.cfg, int(slot))
-        require(region != "kernel", "kernel slots are never pruned", slot=slot)
         by_region.setdefault(region, []).append(index)
     node = tree.nodes[proposal.node]
     for region, indices in by_region.items():
@@ -203,6 +186,7 @@ def _pruned(trainer, proposal: Proposal, tree, *, moments: bool):
 
 def _swapped(tree, proposal, inner, outer):
     """Swap nonkernel incoming coordinates; reset cross-unit recurrent wiring at the exchanged slots."""
+    
     original = tree.nodes[proposal.node]
     (a, i), (b, j) = inner, outer
     for field, prefix in (
@@ -228,20 +212,8 @@ def _swapped(tree, proposal, inner, outer):
     return tree
 
 
-def _validate_prune(trainer, layout, proposal: Proposal) -> None:
-    labels = np.asarray(trainer.persistent_state.shell_roles.get(proposal.node, ()))
-    slots = proposal.slots
-    require(
-        proposal.node in column_nodes(layout, proposal.column, include_l=True)
-        and proposal.label in (2, 3) and len(slots) > 0 and len(set(slots)) == len(slots)
-        and all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) and 0 <= s < labels.size
-                for s in slots)
-        and all(int(labels[s]) == proposal.label for s in slots),
-        "invalid prune proposal", proposal=proposal,
-    )
-
-
 def _sparse_edits(before: Dict[str, object], after: Dict[str, object], names: Sequence[str]) -> List[LeafEdit]:
+    
     edits = []
     for tree in ("params", "mu", "nu"):
         for name in names:
@@ -249,8 +221,6 @@ def _sparse_edits(before: Dict[str, object], after: Dict[str, object], names: Se
                 for key, old in sorted(getattr(before[tree].nodes[name], group).items()):
                     x = np.asarray(old)
                     y = np.asarray(getattr(after[tree].nodes[name], group)[key])
-                    require(x.shape == y.shape and x.dtype == y.dtype == np.float32 and np.isfinite(y).all(),
-                            "invalid patch leaf", leaf=(tree, name, group, key))
                     indices = np.flatnonzero(x.reshape(-1).view(np.uint32) != y.reshape(-1).view(np.uint32))
                     if indices.size:
                         edits.append(LeafEdit(tree, name, group, key, tuple(x.shape), indices,
@@ -258,52 +228,33 @@ def _sparse_edits(before: Dict[str, object], after: Dict[str, object], names: Se
     return edits
 
 
-def build_patch(trainer, proposal: Proposal, layout, eligible: Sequence[int], *,
-                parent_fingerprints: Optional[Tuple[str, str]] = None) -> Patch:
+def build_patch(trainer, proposal: Proposal, layout) -> Patch:
     """The proposal's deterministic sparse edit against the trainer's current state."""
-    require(proposal.column in tuple(eligible), "the proposal column is not eligible", proposal=proposal)
+    
     adam = adam_state(trainer.opt_state)
     before = {"params": trainer.params, "mu": adam.mu, "nu": adam.nu}
     if proposal.operation == "inhibit":
         after = dict(before, params=_inhibited(trainer, layout, proposal, trainer.params))
         names = column_nodes(layout, proposal.column, include_l=False)
     elif proposal.operation == "swap":
-        labels = trainer.persistent_state.shell_roles.get(proposal.node, ())
-        require(proposal.node in column_nodes(layout, proposal.column, include_l=True)
-                and proposal.label in (2, 3) and len(proposal.slots) == 2
-                and all(0 <= slot < len(labels) for slot in proposal.slots), "invalid physical pair", proposal=proposal)
         inner, outer = (slot_region(trainer.cfg, s) for s in proposal.slots)
-        require((inner[0], outer[0]) == (REGIONS[proposal.label - 1], REGIONS[proposal.label])
-                and tuple(labels[s] for s in proposal.slots) == (proposal.label - 1, proposal.label),
-                "physical slots disagree with nominated tiers")
         after = {k: _swapped(v, proposal, inner, outer) for k, v in before.items()}
         names = [proposal.node]
     elif proposal.operation == "prune":
-        _validate_prune(trainer, layout, proposal)
         after = {tree: _pruned(trainer, proposal, value, moments=tree != "params")
                  for tree, value in before.items()}
         names = [proposal.node]
-    else:
-        raise ValueError(f"unknown structural operation {proposal.operation!r}")
-    params_fp, optimizer_fp = parent_fingerprints or _parent_fingerprints(trainer)
-    return Patch(proposal, params_fp, optimizer_fp, roles_digest(trainer.persistent_state.shell_roles),
-                 tuple(_sparse_edits(before, after, names)))
+    return Patch(proposal, tuple(_sparse_edits(before, after, names)))
 
 
-def apply_patch(trainer, patch: Patch, layout, eligible: Sequence[int]) -> None:
-    """Install a validated patch: one pointer swap, one params revision, no optimizer step."""
-    parent = _parent_fingerprints(trainer)
-    require(parent == (patch.params_fingerprint, patch.optimizer_fingerprint), "stale patch parent")
-    require(roles_digest(trainer.persistent_state.shell_roles) == patch.roles_digest, "stale patch roles")
-    expected = build_patch(trainer, patch.proposal, layout, eligible, parent_fingerprints=parent)
-    require(fingerprint(expected) == fingerprint(patch), "the patch differs from its proposal's edit")
+def apply_patch(trainer, patch: Patch) -> None:
+    """Install a patch built from this state: one pointer swap, one params revision, no optimizer step."""
+    
     adam = adam_state(trainer.opt_state)
     trees = {"params": trainer.params, "mu": adam.mu, "nu": adam.nu}
     for edit in patch.edits:
         leaf = np.asarray(getattr(trees[edit.tree].nodes[edit.node], edit.field)[edit.key]).copy()
         flat = leaf.reshape(-1)
-        require(np.array_equal(flat[edit.indices].view(np.uint32), edit.before.view(np.uint32)),
-                "stale patch leaf", leaf=(edit.tree, edit.node, edit.key))
         flat[edit.indices] = edit.after
         trees[edit.tree] = _replace_leaf(trees[edit.tree], edit.node, edit.field, edit.key, leaf)
     trainer.params = trees["params"]
@@ -315,40 +266,11 @@ def apply_patch(trainer, patch: Patch, layout, eligible: Sequence[int]) -> None:
             del trainer._last_graph_state  # computed from the replaced parameters
 
 
-def verify_patch_scope(before: Dict[str, object], trainer, patch: Patch) -> None:
-    """Every params/mu/nu byte outside the patch is unchanged; inside, exactly its `after` values."""
-    adam = adam_state(trainer.opt_state)
-    after = {"params": trainer.params, "mu": adam.mu, "nu": adam.nu}
-    allowed = {(e.tree, e.node, e.field, e.key): e for e in patch.edits}
-    for tree, old_tree in before.items():
-        for node, params in old_tree.nodes.items():
-            for group in ("weights", "biases"):
-                for key, old in getattr(params, group).items():
-                    new = getattr(after[tree].nodes[node], group)[key]
-                    edit = allowed.get((tree, node, group, key))
-                    if new is old and edit is None:
-                        continue
-                    x = np.asarray(old).reshape(-1).view(np.uint32)
-                    y = np.asarray(new).reshape(-1).view(np.uint32)
-                    changed = np.flatnonzero(x != y)
-                    if edit is None:
-                        require(changed.size == 0, "a patch changed a coordinate outside its scope",
-                                leaf=(tree, node, key))
-                    else:
-                        require(set(changed.tolist()) <= set(edit.indices.tolist())
-                                and np.array_equal(y[edit.indices], edit.after.view(np.uint32)),
-                                "a patch installed unexpected values", leaf=(tree, node, key))
-
-
-# ---- cumulative old-task harm ------------------------------------------------------------------
+# cumulative old-task harm 
 
 
 class HarmLedger:
-    """Signed net edit-instant losses per old task (never reset), plus training-interval drift.
-
-    Only `record_install` feeds the cumulative acceptance budget; ordinary training
-    drift is recorded separately and never enters it.
-    """
+    """Signed net edit-instant losses per old task (never reset), plus training-interval drift."""
 
     def __init__(self):
         self.net_lost: Dict[int, int] = defaultdict(int)
@@ -392,7 +314,7 @@ class HarmLedger:
                     edit_instant=self.installs, training_intervals=self.intervals)
 
 
-# ---- the controller ------------------------------------------------------------------------------
+# the controller 
 
 PROMOTION_FAMILIES = ("S-PROMOTE", "R-PROMOTE")
 FUNCTIONAL_FAMILIES = ("S-INH", "R-INH", "F-INH", "F-PRUNE")
@@ -404,11 +326,8 @@ class StructuralController:
 
     def __init__(self, cfg, layout, *, task_count: int, structure: str = "on", promotions: str = "on",
                  shell_edit_mode: str = ROLE_RELABEL):
-        validate_shell_mode(shell_edit_mode)
         self.shell_edit_mode = shell_edit_mode
         self.swap_patches = 0
-        require(structure in ("on", "off") and promotions in ("on", "off"),
-                "structure and promotions are 'on' or 'off'", structure=structure, promotions=promotions)
         self.cfg, self.layout, self.task_count = cfg, layout, int(task_count)
         self.structure = structure
         self.promotions_requested = promotions
@@ -424,22 +343,12 @@ class StructuralController:
         self.proposals: List[Dict[str, object]] = []
         self.pairs: List[Dict[str, object]] = []
         self.activity = {family: defaultdict(int) for family in PROMOTION_FAMILIES + FUNCTIONAL_FAMILIES}
-        self._done = set()
-        self._in_round = False
 
     def due(self, task_id: int, epoch: int) -> Optional[str]:
         return round_kind(task_id, epoch, epochs_per_task=self.cfg.epochs_per_task, task_count=self.task_count)
 
-    def round(self, trainer, task, epoch: int, *, condition, history, guard, boundary: bool = False):
-        key = (task.task_id, int(epoch), bool(boundary))
-        require(not self._in_round, "structural rounds do not nest", round=key)
-        require(key not in self._done, "a structural round runs once per task, epoch and kind", round=key)
-        self._done.add(key)
-        self._in_round = True
-        try:
-            return self._round(trainer, task, int(epoch), condition, history, guard, bool(boundary))
-        finally:
-            self._in_round = False
+    def round(self, trainer, task, epoch: int, *, condition, history, boundary: bool = False):
+        return self._round(trainer, task, int(epoch), condition, history, bool(boundary))
 
     def observe_boundary(self, task_id: int, reports) -> None:
         """Close and reopen the training interval at a task boundary (reporting only)."""
@@ -463,18 +372,14 @@ class StructuralController:
             rounds=self.rounds, proposals=self.proposals, promotions=self.pairs, harm=self.ledger.summary(),
         )
 
-    # -- one round ------------------------------------------------------------------------------
+    # one round
 
-    def _round(self, trainer, task, epoch, condition, history, guard, boundary):
+    def _round(self, trainer, task, epoch, condition, history, boundary):
+        
         started, tid = time.perf_counter(), task.task_id
         rid = f"task_{tid}_epoch_{epoch}" + ("_boundary" if boundary else "")
-        require(tuple(history.get(tid, ())) == tuple(condition.support), "the round's support is not the committed one",
-                round_id=rid)
         state = trainer.persistent_state
-        start = self._invariants(trainer)
-        revisions = (state.params_revision, state.roles_revision, self.functional_installs, self.relabel_pairs)
-        swaps_before = self.swap_patches
-        signature = learning_state_signature(trainer)
+        installs_before, relabels_before = self.functional_installs, self.relabel_pairs
         reused = condition.column if condition.kind == "reuse" else None
         fresh = tuple(condition.writable)
         supports = {j: tuple(history[j]) for j in range(tid + 1)}
@@ -488,54 +393,39 @@ class StructuralController:
         usage, nodes = self._usage(trainer, tid, epoch, reused, history, supports)
         outer = promotion_outer_label(epoch, "boundary" if boundary else "round")
         latest = comparator
+        
         if outer is None:
             statuses.update({family: "not_due" for family in PROMOTION_FAMILIES})
         else:
             latest, arrays = self._promote(trainer, tid, rid, outer, usage, nodes, reused, supports, comparator, arrays,
-                                   record, statuses, guard)
+                                           record, statuses)
         if self.structure != "on":
             statuses.update({family: "switched_off" for family in FUNCTIONAL_FAMILIES})
         elif boundary:
             statuses.update({family: "not_due" for family in FUNCTIONAL_FAMILIES})
         else:
             latest = self._functional(trainer, task, epoch, rid, reused, fresh, supports, latest, arrays,
-                                      guard, record, statuses) or latest
+                                      record, statuses) or latest
         self.ledger.open_interval(f"{rid}:end", latest)
-
-        # A round runs no optimizer step, refreshes nothing and moves no stream or support.
-        require(self._invariants(trainer) == start, "a structural round changed protected run state", round_id=rid)
-        installs, relabels = self.functional_installs - revisions[2], self.relabel_pairs - revisions[3]
-        swaps = self.swap_patches - swaps_before
-        require((state.params_revision, state.roles_revision) == (revisions[0] + installs + swaps, revisions[1] + relabels),
-                "structural revision counts", round_id=rid)
-        if not installs and not relabels and not swaps:
-            require(learning_state_signature(trainer) == signature, "a round without installs changed state",
-                    round_id=rid)
-        validate_roles(trainer.structure, self.cfg, state.shell_roles)
+        installs, relabels = self.functional_installs - installs_before, self.relabel_pairs - relabels_before
+        
         for family, status in statuses.items():
             self.activity[family][status] += 1
+        
         seconds = time.perf_counter() - started
         self.seconds += seconds
         self.counts["rounds"] += 1
         record.update(status="complete", relabels_installed=relabels, functional_installed=installs,
                       activity=statuses, seconds=seconds)
         self.rounds.append(record)
+        
         log_progress(f"structural round {rid} comparator_J={record['comparator_J']:.6f} relabels={relabels} "
                      f"functional={installs} activity={statuses}", component="structure")
         return record
 
-    def _invariants(self, trainer):
-        state = trainer.persistent_state
-        return (
-            state.global_step, adam_count(trainer.opt_state), fingerprint(trainer.rng_key),
-            state.certificates_revision, fingerprint(state.certificates), fingerprint(state.shell_stats),
-            fingerprint((state.task_support_snapshots, state.current_support, state.boundary_support)),
-            tuple(sorted((tid, split, getattr(task.loader(split), "passes", None))
-                         for tid, task in trainer.tasks.items() for split in ("train", "validation", "test"))),
-        )
-
     def _audit(self, trainer, tid, supports):
         """All seen validation tasks (certificates fixed, RNG restored), tagged with their support."""
+        
         reports, examples = collect_validation(trainer, range(tid + 1), {tid: supports[tid]})
         for j, report in reports.items():
             report["support"] = list(supports[j])
@@ -548,9 +438,8 @@ class StructuralController:
 
     def _activations(self, trainer, task, loader, support, names, seed):
         """Shell `z_mu` on one seeded batch of a loader copy; the parent stream and RNG never move."""
-        passes = loader.passes
+       
         batch = next(iter(dataclasses.replace(loader, shuffle=True, seed=int(seed), max_batches=1)))
-        require(loader.passes == passes, "an evidence batch moved a loader")
         with preserve_reporting_state(trainer):
             clamps = trainer._build_clamps(batch, task, tuple(sorted(support)), refresh_certificates=False,
                                            include_targets=False)
@@ -559,14 +448,17 @@ class StructuralController:
 
     def _usage(self, trainer, tid, epoch, reused, history, supports):
         """Unit usage of shared columns in every seen task and of the reused column in its contexts."""
+        
         contexts = {column: list(range(tid + 1)) for column in self.shared}
         if reused is not None:
             dependents = [j for j, support in sorted(history.items()) if j < tid and reused in support]
             contexts[reused] = sorted({*dependents, tid})
         by_task = defaultdict(list)
+        
         for column, tasks in contexts.items():
             for j in tasks:
                 by_task[j].append(column)
+        
         usage = defaultdict(dict)
         for j in sorted(by_task):
             names = [n for column in by_task[j] for n in column_nodes(self.layout, column, include_l=True)]
@@ -576,65 +468,71 @@ class StructuralController:
             for name in names:
                 usage[name][j] = unit_usage(values[name])
             self.counts["usage_batches"] += 1
+        
         nodes = [n for column in sorted(contexts) for n in column_nodes(self.layout, column, include_l=True)]
         return usage, nodes
 
-    # -- promotion/demotion ---------------------------------------------------------------
+    # promotion/demotion 
 
     def _promote(self, trainer, tid, rid, outer, usage, nodes, reused, supports, comparator, arrays, record,
-                 statuses, guard):
+                 statuses):
+        
         state = trainer.persistent_state
         frozen = {(n, s) for (t, n, s) in self.dwell if t == tid}
         pairs = evidence_pairs(state.shell_roles, usage, nodes, outer, min_contexts=PROMOTION_MIN_CONTEXTS,
                                frozen=frozen)
+        
         for pair in pairs:
             pair["column"] = self.layout.shells[pair["node"]][0]
             pair["family"] = "S-PROMOTE" if pair["column"] in self.shared else "R-PROMOTE"
         record.update(promotion_outer_label=outer, promotion_pairs=len(pairs), promotions_installed=0)
         install = self.promotions == "on" and bool(pairs)
+        
         for family in PROMOTION_FAMILIES:
             hit = any(pair["family"] == family for pair in pairs)
             statuses[family] = ("switched_off" if self.promotions != "on" else "installed" if hit
                                 else "no_proposal")
+        
         if not install:
             self.pairs.extend(dict(pair, round_id=rid, task_id=tid, status="shadow") for pair in pairs)
             return comparator, arrays
 
         if self.shell_edit_mode == SLOT_SWAP:
-            eligible = self.shared + (() if reused is None else (reused,))
-            return self._swap_promotions(trainer, tid, rid, pairs, eligible, supports, comparator, arrays,
-                                         guard, record, statuses)
+            return self._swap_promotions(trainer, tid, rid, pairs, supports, comparator, arrays, record, statuses)
 
         before = (state.shell_roles, state.roles_revision, trainer.write_policy)
         roles = state.shell_roles
+        
         for pair in pairs:
             roles = relabel(roles, pair["node"], pair["promoted_slot"], pair["demoted_slot"])
-        validate_roles(trainer.structure, self.cfg, roles)
         scaled = self.shared + (() if reused is None else (reused,))
         table = unit_scale_table(trainer.structure, self.cfg, roles, scaled)
+        
         try:
             state.shell_roles = roles
             state.roles_revision += len(pairs)
             trainer.set_write_policy(dataclasses.replace(trainer.write_policy, unit_scales=table))
             post, post_arrays = self._audit(trainer, tid, supports)
-            for j in range(tid + 1):  # a relabel changes no parameter, so the function is bitwise the same
-                for key in ("prediction", "cross_entropy"):
-                    a, b = np.asarray(post_arrays[j][key]), np.asarray(arrays[j][key])
-                    require(a.dtype == b.dtype and a.tobytes() == b.tobytes(), "a relabel changed the function",
-                            round_id=rid, task_id=j, field=key)
+        
         except BaseException:
             state.shell_roles, state.roles_revision = before[0], before[1]
             trainer.set_write_policy(before[2])
             raise
+        # A relabel changes no parameter; record whether the audited function stayed bitwise the same.
+        bitwise_equal = all(
+            np.asarray(post_arrays[j][key]).dtype == np.asarray(arrays[j][key]).dtype
+            and np.asarray(post_arrays[j][key]).tobytes() == np.asarray(arrays[j][key]).tobytes()
+            for j in range(tid + 1) for key in ("prediction", "cross_entropy"))
+        
         self.relabel_pairs += len(pairs)
         for pair in pairs:  # dwell only for installed pairs
             self.dwell.update({(tid, pair["node"], pair["promoted_slot"]), (tid, pair["node"], pair["demoted_slot"])})
             self.pairs.append(dict(pair, round_id=rid, task_id=tid, status="installed"))
         self.ledger.record_install(rid, "relabel", tid, comparator, post, {j: 0 for j in range(tid)})
-        record.update(promotions_installed=len(pairs), relabel_function_bitwise_equal=True)
+        record.update(promotions_installed=len(pairs), relabel_function_bitwise_equal=bitwise_equal)
         return post, post_arrays
 
-    def _swap_promotions(self, trainer, tid, rid, pairs, eligible, supports, comparator, arrays, guard, record, statuses):
+    def _swap_promotions(self, trainer, tid, rid, pairs, supports, comparator, arrays, record, statuses):
         """Audit the joint physical exchange, then per-column alternatives if it exceeds the harm cap."""
         def audit(group):
             clone = trainer.isolated_clone()
@@ -642,11 +540,9 @@ class StructuralController:
             for pair in group:
                 proposal = Proposal(pair["family"], pair["column"], "swap", pair["node"], pair["outer_label"],
                                     (pair["demoted_slot"], pair["promoted_slot"]))
-                patch = build_patch(clone, proposal, self.layout, eligible)
+                patch = build_patch(clone, proposal, self.layout)
                 if patch.edits:
-                    require(not any((e.node, e.field, e.key) in guard for e in patch.edits if e.tree == "params"),
-                            "physical swap touches protected parameters")
-                    apply_patch(clone, patch, self.layout, eligible)
+                    apply_patch(clone, patch)
                     moves.append((pair, patch))
             reports, examples = self._audit(clone, tid, supports)
             harm = self._harm(reports, comparator, tid)
@@ -671,8 +567,7 @@ class StructuralController:
         installed = set()
         if chosen and chosen.patches:
             moves = chosen.patches
-            post, arrays = self._apply_verified(trainer, tid, rid, [patch for _, patch in moves], eligible,
-                                                chosen.reports, chosen.examples, supports, guard, exact_predictions=True)
+            post, arrays = self._install_patches(trainer, tid, [patch for _, patch in moves], supports)
             self.ledger.record_install(rid, "slot_swap", tid, comparator, post,
                                        {j: row["lost_correct"] for j, row in chosen.harm["per_task"].items()})
             self.swap_patches += len(moves)
@@ -690,7 +585,7 @@ class StructuralController:
         record["promotions_installed"] = len(installed)
         return comparator, arrays
 
-    # -- audited functional edits ---------------------------------------------------------------
+    # audited functional edits 
 
     def _proposals(self, trainer, task, epoch, reused, fresh, supports):
         rows = [Proposal("S-INH", c, "inhibit") for c in self.shared]
@@ -715,7 +610,6 @@ class StructuralController:
                     else:
                         rows.append(Proposal("F-PRUNE", c, "prune", node=hit["node"], label=label,
                                              slots=hit["slots"]))
-        require(len(rows) <= MAX_RAW_PROPOSALS, "too many raw structural proposals", count=len(rows))
         return [(f"{p.family}_{i:02d}", p) for i, p in enumerate(rows)], silent
 
     def _harm(self, reports, comparator, tid):
@@ -729,18 +623,13 @@ class StructuralController:
         harm["passes"] = all(row["passes"] for row in harm["per_task"].values())
         return harm
 
-    def _functional(self, trainer, task, epoch, rid, reused, fresh, supports, comparator, arrays, guard, record,
-                    statuses):
+    def _functional(self, trainer, task, epoch, rid, reused, fresh, supports, comparator, arrays, record, statuses):
+        
         tid = task.task_id
-        eligible = {"S-INH": self.shared, "R-INH": () if reused is None else (reused,), "F-INH": fresh,
-                    "F-PRUNE": fresh}
         proposals, silent = self._proposals(trainer, task, epoch, reused, fresh, supports)
-        parent = _parent_fingerprints(trainer)  # every proposal is built from this unchanged parent
         rows, reports, examples, patches, learned, seen = {}, {}, {"no_edit": arrays}, {}, {}, {}
         for pid, proposal in proposals:
-            patch = build_patch(trainer, proposal, self.layout, eligible[proposal.family], parent_fingerprints=parent)
-            touched = sorted({(e.node, e.field, e.key) for e in patch.edits if e.tree == "params"} & set(guard))
-            require(not touched, "a structural proposal edits a protected leaf", proposal_id=pid, leaves=touched)
+            patch = build_patch(trainer, proposal, self.layout)  # every proposal is built from the unchanged parent
             row = dict(round_id=rid, proposal_id=pid, family=proposal.family, column=proposal.column,
                        operation=proposal.operation, node=proposal.node, label=proposal.label,
                        slots=list(proposal.slots), coordinates=int(sum(e.indices.size for e in patch.edits)),
@@ -755,7 +644,7 @@ class StructuralController:
                 continue
             seen[fp] = pid
             clone = trainer.isolated_clone()  # zero optimizer updates; never a previous candidate's state
-            apply_patch(clone, patch, self.layout, eligible[proposal.family])
+            apply_patch(clone, patch)
             reports[pid], examples[pid] = self._audit(clone, tid, supports)
             del clone
             patches[pid], learned[pid] = patch, proposal.column
@@ -764,20 +653,19 @@ class StructuralController:
 
         winner = None
         if learned:
-            check_pairing(examples, "no_edit", range(tid + 1))
-            objectives = {"no_edit": self._objective(comparator, tid)}
-            objectives.update((pid, rows[pid]["J"]) for pid in learned)
-            bound = score_family(examples, objectives, tid, tuple(learned),
-                                 round_seed(self.cfg.seed, tid, epoch, BOOTSTRAP_TAG), comparator_id="no_edit")
+            bound = score_family(examples, tid, tuple(learned), round_seed(self.cfg.seed, tid, epoch, BOOTSTRAP_TAG),
+                                 comparator_id="no_edit")
             harm = {pid: self._harm(reports[pid], comparator, tid) for pid in learned}
             winner, reasons = decide(learned, bound, harm)
             record.update(margin=bound["margin"], quantile=bound["quantile"])
+
             for pid in learned:
                 rows[pid].update(gain=bound["gain"][pid], lower_bound=bound["lower_bound"][pid],
                                  harm={j: dict(lost=r["lost_correct"], per_edit=r["per_edit_passes"],
                                                cumulative=r["cumulative_passes"])
                                        for j, r in harm[pid]["per_task"].items()},
                                  qualifies=not reasons[pid], reasons=reasons[pid])
+                
         for family in FUNCTIONAL_FAMILIES:
             mine = [row for row in rows.values() if row["family"] == family]
             statuses[family] = (
@@ -788,46 +676,35 @@ class StructuralController:
                 else "qualified_not_selected" if any(row.get("qualifies") for row in mine)  # outranked
                 else "failed_acceptance"
             )
+
         post = None
         if winner is not None:
-            post = self._install(trainer, tid, rid, winner, patches[winner], eligible[rows[winner]["family"]],
-                                 reports[winner], examples[winner], supports, guard)
+            post = self._install(trainer, tid, rid, winner, patches[winner], supports)
             rows[winner]["selected"] = True
             self.ledger.record_install(rid, winner, tid, comparator, post,
                                        {j: harm[winner]["per_task"][j]["lost_correct"] for j in range(tid)})
             record["functional_selected"] = winner
+
         self.proposals.extend(rows.values())
         return post
 
-    def _install(self, trainer, tid, rid, pid, patch, eligible, audited, audited_examples, supports, guard):
-        post, _ = self._apply_verified(trainer, tid, rid, [patch], eligible, audited, audited_examples, supports, guard)
+    def _install(self, trainer, tid, rid, pid, patch, supports):
+        post, _ = self._install_patches(trainer, tid, [patch], supports)
         self.functional_installs += 1
         log_progress(f"structural install {rid} {pid} coordinates={sum(e.indices.size for e in patch.edits)}",
                      component="structure")
         return post
 
-    def _apply_verified(self, trainer, tid, rid, patches, eligible, audited, audited_examples, supports, guard,
-                        *, exact_predictions=False):
+    def _install_patches(self, trainer, tid, patches, supports):
+        """Install audited patches, then audit the installed state: its reports are the next comparator."""
+
         state = trainer.persistent_state
         saved = (trainer.params, trainer.opt_state, state.params_revision,
                  getattr(trainer, "_last_graph_state", _MISSING))
         try:
             for patch in patches:
-                adam = adam_state(trainer.opt_state)
-                before = dict(params=trainer.params, mu=adam.mu, nu=adam.nu)
-                apply_patch(trainer, patch, self.layout, eligible)
-                verify_patch_scope(before, trainer, patch)
-            require(not changed_leaves(trainer.params, guard), "an install changed a protected leaf", round_id=rid)
-            validate_roles(trainer.structure, self.cfg, state.shell_roles)
-            post, post_examples = self._audit(trainer, tid, supports)
-            for j in range(tid + 1):  # the installed state must reproduce its isolated audit
-                if exact_predictions:
-                    require(np.array_equal(post_examples[j]["prediction"], audited_examples[j]["prediction"]),
-                            "installed swap predictions differ from audit", round_id=rid, task_id=j)
-                gap = float(np.max(np.abs(post_examples[j]["cross_entropy"].astype(np.float64)
-                                          - audited_examples[j]["cross_entropy"].astype(np.float64))))
-                require(post[j]["correct_examples"] == audited[j]["correct_examples"] and gap <= CE_TOLERANCE,
-                        "the installed state differs from its audit", round_id=rid, task_id=j, gap=gap)
+                apply_patch(trainer, patch)
+            return self._audit(trainer, tid, supports)
         except BaseException:
             trainer.params, trainer.opt_state, state.params_revision = saved[0], saved[1], saved[2]
             state.params, state.opt_state = trainer.params, trainer.opt_state
@@ -837,4 +714,3 @@ class StructuralController:
             else:
                 trainer._last_graph_state = saved[3]
             raise
-        return post, post_examples

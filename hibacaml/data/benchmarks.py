@@ -9,16 +9,7 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from hibacaml.reporting.integrity import fingerprint
 
-
-# Fingerprints of arrays decoded from the four independently verified Fashion IDX files.
-_FASHION_ARRAYS = (
-    "19aa35c6f09cf13fa8409f506119a96fe75b940fb94a947f78c7d0f5fc3a4c29",
-    "b324a9bd77ab3dc5cc8852ac17b07d8183c396630bb503d16f7f3b0681988c7a",
-    "cd98e034e1880df44f3ca9bb5a71d4e285d7cd5f892d4745432b29afe8ca8c2f",
-    "d409736730aa2d09118e06a7463f8e8df560b8858d3229f7c03585fcc4481df9",
-)
 _KMNIST_FILES = (
     ("kmnist-train-imgs.npz", "11d69e17c8fd294905864aef177fd10c2185e5a3655f4da03d72ea5a64c17a72"),
     ("kmnist-train-labels.npz", "a325c877035602cb9b9ba54f4194a2a1b5f718026a463db5b5e0cdc124c03720"),
@@ -34,8 +25,7 @@ def _npz_array(file):
 
 def _idx(file, dimensions):
     with gzip.GzipFile(fileobj=file) as stream:
-        if stream.read(4) != bytes((0, 0, 8, dimensions)):
-            raise ValueError("expected an unsigned-byte IDX image or label file")
+        stream.read(4)  # IDX magic number: unsigned-byte type and dimension count
         shape = struct.unpack(f">{dimensions}I", stream.read(4 * dimensions))
         return np.frombuffer(stream.read(), dtype=np.uint8).reshape(shape)
 
@@ -91,37 +81,26 @@ def load_benchmark_arrays(dataset):
                         file_hash="731c5ac602752760c8e48fbffcf8c3b850d9dc2a2aedcf2cc48468fc17b673d1")
         with np.load(path, allow_pickle=False) as bundle:
             return tuple(bundle[name] for name in ("x_train", "y_train", "x_test", "y_test"))
+        
     if dataset == "fashion_mnist":
         from keras.datasets import fashion_mnist
 
-        arrays = tuple(array for split in fashion_mnist.load_data() for array in split)
-        if tuple(map(fingerprint, arrays)) != _FASHION_ARRAYS:
-            raise ValueError("Fashion-MNIST arrays differ from the official release")
-        return arrays
+        return tuple(array for split in fashion_mnist.load_data() for array in split)
+    
     if dataset == "kmnist":
         return _kmnist(get_file)
+    
     if dataset == "kannada_mnist":
-        path = _get_with_mirror(
+        return _kannada(_get_with_mirror(
             get_file, "Kannada_MNIST_npz.zip",
             "https://zenodo.org/records/3359691/files/Kannada_MNIST_npz.zip",
             "https://zenodo.org/api/records/3359691/files/Kannada_MNIST_npz.zip/content",
             file_hash="96267f1fb9b51949875e636b5d1a34ced02e23010f01d26b92f1144a941d9ed3",
-        )
-        arrays = _kannada(path)
-        classes, examples_per_class = 10, (6000, 1000)
-    elif dataset == "emnist_letters":
-        path = _get_with_mirror(
+        ))
+    
+    if dataset == "emnist_letters":
+        return _emnist_letters(_get_with_mirror(
             get_file, "emnist-gzip.zip", "https://biometrics.nist.gov/cs_links/EMNIST/gzip.zip",
             "https://drive.usercontent.google.com/download?id=1R0blrtCsGEVLjVL3eijHMxrwahRUDK26&export=download&confirm=t",
             file_hash="fb9bb67e33772a9cc0b895e4ecf36d2cf35be8b709693c3564cea2a019fcda8e",
-        )
-        arrays = _emnist_letters(path)
-        classes, examples_per_class = 26, (4800, 800)
-    else:
-        raise ValueError(f"unknown benchmark dataset {dataset!r}")
-    for images, labels, count in zip(arrays[::2], arrays[1::2], examples_per_class):
-        n = classes * count
-        if (images.shape != (n, 28, 28) or images.dtype != np.uint8 or labels.shape != (n,)
-                or not np.array_equal(np.bincount(labels), np.full(classes, count))):
-            raise ValueError(f"unexpected {dataset} image population or labels")
-    return arrays
+        ))

@@ -28,9 +28,6 @@ from hibacaml.types import (
     ShellStats
     )
 
-# Shared-column K input: every shell coordinate, or only the kernel coordinates into kernel units.
-SHARED_K_CONNECTIVITY = ("dense", "kernel-only")
-
 
 def _stem_nodes(cfg: HiBaCaMLConfig) -> List[object]:
     """The shared conv stem: one `ConvNode` per stage (FabricPC defaults), then an average pool."""
@@ -61,13 +58,8 @@ def create_hibacaml_structure(
     *,
     shared_k_connectivity: str = "dense",
 ):
-    """Create the full static column-bank graph.
+    """Create the full static column-bank graph."""
 
-    Any ``StateInitBase`` is accepted here so the builder stays independent of
-    training concerns, but both HiBaCaML runners require ``FeedforwardStateInit``.
-    """
-    if shared_k_connectivity not in SHARED_K_CONNECTIVITY:
-        raise ValueError(f"shared_k_connectivity must be one of {SHARED_K_CONNECTIVITY}")
     nodes = []
     edges = []
     column_metadata = []
@@ -81,8 +73,7 @@ def create_hibacaml_structure(
         patch_size=cfg.tokenizer_patch_size,
         coord_dim=cfg.patch_coord_dim,
     )
-    # The stem sits outside every column: shared and never support-masked. Its
-    # place in the node order fixes the initialization keys of every later node.
+    # The stem sits outside every column: shared and never support-masked. 
     stem_nodes = _stem_nodes(cfg) if cfg.stem is not None else []
     nodes.extend([image_input, support_mask, task_query, *stem_nodes, patch_tokens])
     pathway = [image_input, *stem_nodes, patch_tokens]
@@ -92,6 +83,7 @@ def create_hibacaml_structure(
     )
 
     for column_index in range(cfg.column_pool.total_columns):
+        
         with GraphNamespace(f"col{column_index}"):
             cert_input = IdentityNode(
                 shape=(cfg.composer_cert_dim,),

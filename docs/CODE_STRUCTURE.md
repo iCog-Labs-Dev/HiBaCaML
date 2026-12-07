@@ -181,8 +181,8 @@ Split-CIFAR-10 selects supports with `BoundarySelector` and schedules
 
 `hibacaml/control/structure.py`
 : Audited shell adaptation for Split-CIFAR-10: the round schedule, sparse
-  parameter/moment patches (`Proposal`, `Patch`, `build_patch`, `apply_patch`,
-  `verify_patch_scope`), the cumulative `HarmLedger`, and `StructuralController`,
+  parameter/moment patches (`Proposal`, `Patch`, `build_patch`, `apply_patch`),
+  the cumulative `HarmLedger`, and `StructuralController`,
   which schedules promotion/demotion, inhibition and recoverable pruning from
   the epoch hook. The default role exchange changes labels and write rates. The
   physical option exchanges eligible nonkernel coordinates and corresponding
@@ -295,9 +295,9 @@ Split-CIFAR-10 selects supports with `BoundarySelector` and schedules
   its ordinary local prediction errors. That is what keeps this predictive
   coding rather than global backpropagation.
   The factors act only when every supervised target is clamped, which is exactly
-  training; a partial target set is rejected. `build_programs` refuses a graph
-  built with stock `InferenceSGD`, since the two auxiliary terms would then
-  appear in the reported loss without affecting learning. The auxiliary weights
+  training. The graph must be built with `HiBaCaMLPCInference`; with stock
+  `InferenceSGD` the two auxiliary terms would appear in the reported loss
+  without affecting learning. The auxiliary weights
   are the whole control surface: with `parent_child_loss_weight` and the three
   composer penalty weights at zero, both factors take an early return and the
   update reduces to ordinary three-term predictive coding.
@@ -330,8 +330,7 @@ ordinary per-batch lifecycle.
   directory plus config re-rooting), `log_runtime` (logs the backend and devices,
   returns backend, Git revision and JAX/jaxlib versions) and
   `architecture_metadata` (layout, tokens and parameter count for CIFAR).
-  `require_production_runtime` checks for GPU and enabled JIT in ordinary
-  Split-MNIST Class-IL, both MNIST-family benchmark runners and both CIFAR entry points.
+  `LEARNERS` maps the `learning` name (`"backprop"` or `"pc"`) to its trainer class.
 
 `hibacaml/reporting/`
 : `logger.py` is the progress logger and
@@ -346,11 +345,10 @@ ordinary per-batch lifecycle.
   tables) and the shared continual-learning metrics (`mean_seen_accuracy`,
   `mean_forgetting`, `continual_extras`). `plots.py` holds the figures for
   static and sequential runs and selects the headless Agg backend on import.
-  `integrity.py` holds the run-invariant checks (`require`, `IntegrityError`,
-  `require_finite`) and byte-exact digests used for protection and isolation
-  checks (`fingerprint`, `column_fingerprints`, `leaf_digests`,
-  `learning_state_signature`). Its `preserve_reporting_state` context manager
-  restores the trainer RNG and cached graph state after observation.
+  `integrity.py` holds the byte-exact digests published in run records
+  (`fingerprint`, `column_fingerprints`, `learning_state_signature`). Its
+  `preserve_reporting_state` context manager restores the trainer RNG and cached
+  graph state after observation.
   `class_il.py` scores mixed global-class predictions and computes acquisition,
   backward transfer, forgetting and newest-class capture.
 
@@ -378,7 +376,7 @@ over selected rows. [Public reload example](SUPPORT_ROUTER.md#split-mnist-integr
 
 `experiments/cifar.py`
 : Full-CIFAR-10: one ten-class task on a fixed 4 shared + 5 adaptive layout,
-  backprop, with checks that reserve columns never change.
+  backprop; reserve columns stay inactive.
 
 `experiments/split_cifar.py`
 : Split-CIFAR-10: restricted column reuse at each task boundary, audited shell
@@ -391,19 +389,22 @@ over selected rows. [Public reload example](SUPPORT_ROUTER.md#split-mnist-integr
 ### 2.1 Split-MNIST
 
 Class-IL is the default. The runner sets ten-way targets, replaces task queries
-with zeros and seals pair-specific test loaders before registration. The
+with zeros and replaces pair-specific test loaders with size-only placeholders
+before registration. The
 backprop benchmark fixes the T0 support and starts teacher search at T1.
 The digit runner’s boundary loop lives in `_run_class_il`.
 
 1. Train the task with `train_task` and use supplied-support validation for its completion report.
 2. Save the checkpoint and fit one router entry on the current task's ordered
-   raw fit images, using the support actually frozen by training. Save and
-   reload the cumulative bank against the checkpoint hash and support history.
+   raw fit images, using the support actually frozen by training, and save the
+   cumulative bank. The learning-state signature is recorded just before
+   acquisition. If the support repeats an earlier whole support, the run keeps the
+   checkpoint and earlier banks, records `duplicate_support` and stops with
+   `status="incomplete"`.
 3. Evaluate the seen digit pairs from one fixed permutation of official test
    rows. The router receives only raw images. The classifier receives the original
    normalized pixels grouped by the chosen support, masked certificates and a zero
-   query. The evaluator restores row order, scores ten-way predictions and checks
-   the training-state fingerprint.
+   query. The evaluator restores row order and scores ten-way predictions.
 4. Write per-image predictions and the boundary summaries.
 
 For image-only inference from a trusted saved boundary, use `load_routed_model`
@@ -463,19 +464,19 @@ run_experiment(cfg, support_policy=..., structure=..., promotions=..., replay_su
   -> install initial role labels
   -> BoundarySelector (control/reuse.py), StructuralController (control/structure.py)
   -> for each task:
-       before the second task: record protected leaves (stem, composer maps, shared columns)
+       before the second task: record the first protected optimizer step
        condition = selector.select(...)       # isolated trials for restricted reuse
        selector.commit(...)                   # allocation + write policy on the real model
        train_task(task, on_epoch_end=hook, collect_examples=True)
          -> compiled update with support mask and write policy
          -> certificate refresh on schedule
-         -> hook: check protection, run any scheduled round and recheck, then run any external callback and recheck
+         -> hook: run any scheduled round, then any external callback
          -> per-epoch validation
          -> at task completion: evaluate all seen test pairs under saved supports
-       boundary checks: update/revision counts, saved supports, column isolation, protection
+       boundary records: update/revision counts and changed columns
        use retained test reports and evaluate validation for every seen task
        write_run_records(...)
-  -> check round count and trial budget, rewrite run records with final status
+  -> rewrite run records with final status
   -> plots
 ```
 

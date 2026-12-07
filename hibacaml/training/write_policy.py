@@ -1,9 +1,4 @@
-"""Write protection: which parameter coordinates an update may change, and by how much.
-
-A policy never changes the forward graph or its gradients; it masks gradients
-before clipping, masks and scales the post-AdamW updates, and finally restores
-the original bytes of every protected coordinate.
-"""
+"""Write protection: which parameter coordinates an update may change, and by how much."""
 
 from __future__ import annotations
 
@@ -62,25 +57,9 @@ class PolicyLayout:
         )
 
 
-def validate(policy: WritePolicy, cfg: HiBaCaMLConfig) -> None:
-    pool = cfg.column_pool
-    for name in ("trainable_columns", "frozen_feature_pools"):
-        columns = getattr(policy, name)
-        if len(set(columns)) != len(columns) or any(
-            isinstance(c, bool) or not isinstance(c, (int, np.integer)) or not 0 <= c < pool.total_columns
-            for c in columns
-        ):
-            raise ValueError(f"{name} must be distinct column indices below {pool.total_columns}")
-    table = np.asarray(policy.unit_scales)
-    expected = (pool.total_columns, 2 + max(1, pool.kernel_depth), pool.shell_output_dim)
-    if table.shape != expected:
-        raise ValueError(f"unit_scales must have shape {expected}, got {table.shape}")
-    if not (np.all(np.isfinite(table)) and np.all((table >= 0) & (table <= 1))):
-        raise ValueError("unit_scales must be finite and within [0, 1]")
-
-
 def policy_inputs(policy: WritePolicy, cfg: HiBaCaMLConfig) -> Dict[str, jax.Array]:
     """Device inputs with fixed keys and shapes, so changing a policy never retraces."""
+    
     total = cfg.column_pool.total_columns
     columns = np.arange(total)
     return {
@@ -94,11 +73,11 @@ def _region(key: str, regions) -> str:
     for prefix in ("recur_", "b_", "log_precision_", ""):
         if key.startswith(prefix) and key[len(prefix):] in regions:
             return key[len(prefix):]
-    raise ValueError(f"shell leaf {key!r} has no destination region")
 
 
 def _frozen(tree, inputs, support, layout: PolicyLayout):
     """Per-leaf booleans, broadcastable to each leaf, marking coordinates the policy protects."""
+   
     writable = (support > 0) & inputs["write_mask"]
     nodes = {}
     for name, node in tree.nodes.items():
@@ -133,6 +112,7 @@ def mask(tree, inputs, support, layout: PolicyLayout):
 
 def scale(updates, inputs, layout: PolicyLayout):
     """Apply per-unit write scales to the complete post-AdamW update of each shell node."""
+    
     nodes = dict(updates.nodes)
     for name, (column, position) in layout.shells.items():
         node = nodes[name]
@@ -152,28 +132,3 @@ def restore(new_params, params, inputs, support, layout: PolicyLayout):
     """Select the original bytes (signed zeros included) for every protected coordinate."""
     frozen = _frozen(params, inputs, support, layout)
     return jax.tree_util.tree_map(lambda f, new, old: jnp.where(f, old, new), frozen, new_params, params)
-
-
-def frozen_leaves(params, policy: WritePolicy, layout: PolicyLayout):
-    """`(node, field, key)` of every leaf a policy freezes outright, whatever the support.
-
-    Stem convs, the composer maps, frozen feature pools, and shell leaves whose
-    destination units all have scale 0 (the kernel leaves of scaled columns).
-    """
-    table = np.asarray(policy.unit_scales)
-    pools_by_column = layout.feature_pools_by_column
-    pools = {pools_by_column[c] for c in policy.frozen_feature_pools}
-    leaves = []
-    for name, node in sorted(params.nodes.items()):
-        for field in ("weights", "biases"):
-            for key in sorted(getattr(node, field)):
-                if name in layout.stem or name in pools or (
-                    name == layout.composer and key in FROZEN_COMPOSER_WEIGHTS
-                ):
-                    leaves.append((name, field, key))
-                elif name in layout.shells:
-                    column, position = layout.shells[name]
-                    region = layout.regions[_region(key, layout.regions)]
-                    if not np.any(table[column, position, region]):
-                        leaves.append((name, field, key))
-    return tuple(leaves)

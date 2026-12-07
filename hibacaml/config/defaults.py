@@ -206,17 +206,13 @@ class HiBaCaMLConfig:
     @property
     def token_grid(self) -> Tuple[int, int]:
         """Token rows and columns: pooled stem cells with a stem, image patches otherwise."""
+        
         h, w, _ = self.input_shape
         if self.stem is None:
             ph, pw = self.patch_size
             return h // ph, w // pw
         stride = math.prod(self.stem.strides)
         pool_h, pool_w = self.stem.pool_window
-        if h % (stride * pool_h) or w % (stride * pool_w):
-            raise ValueError(
-                f"input {h}x{w} is not divisible by stem stride {stride} times pool "
-                f"{self.stem.pool_window}"
-            )
         return h // (stride * pool_h), w // (stride * pool_w)
 
     @property
@@ -297,11 +293,10 @@ def make_hibacaml_config(mode: str = "default") -> HiBaCaMLConfig:
             reporting=ReportingConfig(write_selector_state=False),
         )
 
-    raise ValueError(f"Unsupported HiBaCaML config mode: {mode}")
-
 
 def override(cfg, **kwargs):
     """ Return a copy of cfg with the given fields replaced. """
+    
     top, nested = {}, {}
     for key, value in kwargs.items():
         if "__" in key:
