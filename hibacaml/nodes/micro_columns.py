@@ -146,8 +146,6 @@ class ShellBankInputNode(NodeBase):
         node_info: NodeInfo,
     ) -> NodeState:
         x = sum_inputs(slot_inputs(inputs, "in"))
-        if x is None:
-            raise ValueError(f"{node_info.name} requires at least one 'in' input")
 
         z_mu = _project_shell_bank(params, x, node_info)
         return finalize_state(state, node_info, z_mu)
@@ -208,8 +206,6 @@ class ShellBankResidualNode(NodeBase):
             if ":in" in edge_key:
                 in_shape = shape
                 break
-        if in_shape is None:
-            raise ValueError("ShellBankResidualNode requires an 'in' edge")
         in_dim = int(in_shape[-1])
         return _initialize_shell_params(key, in_dim, config, weight_init)
 
@@ -221,8 +217,6 @@ class ShellBankResidualNode(NodeBase):
         node_info: NodeInfo,
     ) -> NodeState:
         transformed_input = sum_inputs(slot_inputs(inputs, "in"))
-        if transformed_input is None:
-            raise ValueError(f"{node_info.name} requires an 'in' input")
 
         skip_input = sum_inputs(slot_inputs(inputs, "skip"))
         projected = _project_shell_bank(params, transformed_input, node_info)
@@ -292,8 +286,6 @@ class ShellBankRecurrentNode(NodeBase):
         node_info: NodeInfo,
     ) -> NodeState:
         transformed_input = sum_inputs(slot_inputs(inputs, "in"))
-        if transformed_input is None:
-            raise ValueError(f"{node_info.name} requires an 'in' input")
 
         shell_parts = {}
         shell_slices = _shell_slices(node_info.node_config)

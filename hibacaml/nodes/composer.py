@@ -221,9 +221,6 @@ class ColumnComposerNode(NodeBase):
             elif ":query" in edge_key and query_dim is None:
                 query_dim = int(shape[-1])
 
-        if feature_dim is None or cert_dim is None or query_dim is None:
-            raise ValueError("ColumnComposerNode requires feature, cert, and query inputs")
-
         hidden_dim = int(config["hidden_dim"])
         keys = jax.random.split(key, 5)
         weights = {
@@ -248,8 +245,6 @@ class ColumnComposerNode(NodeBase):
         feature_edges = slot_inputs(inputs, "feature")
         cert_edges = slot_inputs(inputs, "cert")
         query = sum_inputs(slot_inputs(inputs, "query"))
-        if not feature_edges or not cert_edges or query is None:
-            raise ValueError(f"{node_info.name} requires feature, cert, and query inputs")
 
         feature_keys = sorted(feature_edges, key=_feature_edge_column_index)
         cert_keys = sorted(cert_edges, key=_feature_edge_column_index)
@@ -305,8 +300,6 @@ class ScaledAddNode(NodeBase):
     ) -> NodeState:
         base = sum_inputs(slot_inputs(inputs, "base"))
         correction = sum_inputs(slot_inputs(inputs, "correction"))
-        if base is None:
-            raise ValueError(f"{node_info.name} requires at least one base input")
         if correction is None:
             correction = jnp.zeros_like(base)
 

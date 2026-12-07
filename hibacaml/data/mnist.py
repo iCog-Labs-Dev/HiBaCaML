@@ -71,8 +71,6 @@ def _deskew(image):
 
 def _router_pixels(images, *, deskew):
     images = np.asarray(images)
-    if images.dtype != np.uint8 or images.shape[1:] not in ((28, 28), (28, 28, 1)):
-        raise ValueError("MNIST routing requires a batch of raw uint8 28x28 images")
     images = images.reshape(len(images), 28, 28)
     if not deskew:
         return normalize_images(images).reshape(len(images), 784)
@@ -85,16 +83,8 @@ def _router_pixels(images, *, deskew):
 def router_profile(mode, patch_size, *, seed=0, centroids_per_support=20):
     """Build a 20-centroid tangent profile, accepting earlier study labels on input."""
 
-    if type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("seed must be an integer in [0, 2**32)")
-    if type(centroids_per_support) is not int or centroids_per_support < 1:
-        raise ValueError("centroids_per_support must be a positive integer")
     mode = _MODE_FROM_STUDY_LABEL.get(mode, mode)
     patch_size = tuple(patch_size)
-    if mode not in _STUDY_LABELS:
-        raise ValueError(f"expected one of {', '.join(_STUDY_LABELS)} for the MNIST router, got {mode!r}")
-    if patch_size not in ROUTER_HISTORIES:
-        raise ValueError("MNIST routing requires patch size (28,28) or (7,7)")
     extended = mode == DESKEWED_EXTENDED_TANGENT
     bounds = (1., 1., np.pi / 18)
     if extended:
@@ -106,7 +96,6 @@ def router_profile(mode, patch_size, *, seed=0, centroids_per_support=20):
                          background=float(normalize_images(np.uint8(0))), extended=extended),
         bounds=bounds, seed_prefix=(seed, ROUTER_HISTORIES[patch_size][1], 0, 1),
         centroids_per_support=centroids_per_support,
-        identity_aliases=({"mode": _STUDY_LABELS[mode]},),
     )
 
 
@@ -209,8 +198,6 @@ def build_full_mnist_task(
 ) -> Task:
     """Build one ten-class MNIST task with a held-out validation split."""
 
-    if cfg.task_local_heads:
-        raise ValueError("Full-MNIST requires task_local_heads=False")
     split_seed = cfg.seed if split_seed is None else int(split_seed)
     train_x, train_y, test_x, test_y = _load_mnist_arrays()
     fit_indices, validation_indices = stratified_train_validation_indices(

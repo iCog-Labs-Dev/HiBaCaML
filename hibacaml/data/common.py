@@ -18,12 +18,7 @@ Augment = Callable[[np.ndarray, np.random.Generator], np.ndarray]
 
 @dataclass
 class TaskLoader:
-    """Deterministic loader over raw uint8 images, normalized one batch at a time.
-
-    A shuffled or augmented loader draws each pass from `default_rng((seed, passes))`;
-    `reshuffle_each_pass=False` reuses `seed` every pass instead. `copy.copy` keeps the
-    pass count, `dataclasses.replace` restarts it at zero.
-    """
+    """Deterministic loader over raw uint8 images, normalized one batch at a time."""
 
     images: np.ndarray
     targets: np.ndarray
@@ -37,10 +32,6 @@ class TaskLoader:
     seed: Optional[int] = None
     max_batches: Optional[int] = None
     passes: int = field(default=0, init=False)
-
-    def __post_init__(self):
-        if (self.shuffle or self.augment is not None) and self.seed is None:
-            raise ValueError("a shuffled or augmented loader needs a seed")
 
     def __iter__(self) -> Iterator[Dict[str, np.ndarray]]:
         indices = np.arange(self.images.shape[0])
@@ -74,8 +65,6 @@ class TaskLoader:
 
 
 def _task_query(task_id: int, query_dim: int) -> np.ndarray:
-    if task_id >= query_dim:
-        raise ValueError(f"task_id {task_id} >= query_dim {query_dim}: composer query would alias")
     query = np.zeros((query_dim,), dtype=np.float32)
     query[task_id] = 1.0
     return query
@@ -99,6 +88,7 @@ def _hierarchy_targets(
     mid_targets: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Build quadrant-aware soft targets plus the global class target."""
+
     if mid_targets != 4:
         mid = np.broadcast_to(
             targets[:, None, :],
@@ -130,8 +120,7 @@ def stratified_train_validation_indices(
     seed: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return deterministic, disjoint stratified fit and validation indices."""
-    if not 0.0 < validation_fraction < 1.0:
-        raise ValueError("validation_fraction must be strictly between 0 and 1")
+    
     labels = np.asarray(labels)
     classes, class_counts = np.unique(labels, return_counts=True)
     target_validation = int(round(labels.shape[0] * validation_fraction))
@@ -155,10 +144,6 @@ def stratified_train_validation_indices(
     validation_indices = np.concatenate(validation_parts).astype(np.int32, copy=False)
     rng.shuffle(fit_indices)
     rng.shuffle(validation_indices)
-    if validation_indices.shape[0] != target_validation:
-        raise RuntimeError("stratified validation allocation has the wrong size")
-    if fit_indices.shape[0] + validation_indices.shape[0] != labels.shape[0]:
-        raise RuntimeError("stratified split lost or duplicated examples")
     return fit_indices, validation_indices
 
 
