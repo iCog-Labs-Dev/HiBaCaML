@@ -656,8 +656,8 @@ controls choose their permitted supports directly and perform zero trial updates
 **Audited shell adaptation.** At scheduled epochs the controller gathers usage
 evidence across contexts. An eligible promotion pairs an outer-shell unit
 with an inner-shell unit. The default `role_relabel` exchanges their labels,
-updates per-unit write rates, and verifies identical predictions and per-example
-cross-entropies at fixed certificates. In `slot_swap` mode, isolated clones
+updates per-unit write rates, and records whether predictions and per-example
+cross-entropies stayed identical at fixed certificates. In `slot_swap` mode, isolated clones
 test the joint physical patch against all seen validation tasks under per-edit
 and cumulative old-task harm caps. A failed joint proposal can fall back to
 passing per-column subsets or their union. The installed patch can move
@@ -782,15 +782,18 @@ for task in tasks:
 
     freeze the actual training support and report supplied-support validation
     save the model checkpoint
+    record the learning-state signature
     acquire one router entry from ordered raw current-task fit images and the frozen support
-    save and verify the cumulative bank paired to the checkpoint
+    if the frozen support repeats an earlier whole support:
+        keep the checkpoint and earlier banks, record duplicate_support, stop as incomplete
+    save the cumulative bank paired to the checkpoint
     for each mixed batch of seen test images:
         route raw images, group by selected support, predict from original normalized images
         restore row order and score the ten-way predictions against global digit labels
     if there is a next task j:
         pre_accuracy[j] = routed test accuracy on the same rows of j using the current model and bank
         record forward transfer for j as 100 * (pre_accuracy[j] - initial_accuracy[j]) percentage points
-    verify observation preserved learning state, then write predictions and summary
+    write predictions and summary
 ```
 
 With `PROTOCOL = "task_il"`, Split-MNIST uses task queries and a binary graph.
@@ -808,7 +811,7 @@ initialize physical tier labels before T0
 
 for task in tasks:
     if task is T1:
-        record the post-T0 protected leaf values before selection
+        record the first protected optimizer step before selection
     if task is T0: choose fresh
     else: trial fresh, one-learned-column variants and diagnostic null on clones
           choose fresh or a qualifying learned-column variant using validation

@@ -16,7 +16,7 @@ pip install -r requirements.txt
 
 ## Experiments
 
-Run from the repository root. The default Split-MNIST Class-IL command, the variants and Letters benchmarks, and both CIFAR commands require a GPU with JIT enabled. Results are written under `runs/`.
+Run from the repository root. The default Split-MNIST Class-IL command, the variants and Letters benchmarks, and both CIFAR commands are meant to run on a GPU with JIT enabled. Results are written under `runs/`.
 
 | Experiment | Command |
 |---|---|
